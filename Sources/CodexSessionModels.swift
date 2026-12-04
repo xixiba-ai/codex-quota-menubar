@@ -25,7 +25,7 @@ struct CodexSession: Identifiable, Hashable {
     }
 
     let id: String
-    let name: String?
+    var name: String?
     let preview: String
     let cwd: String
     let createdAt: Date

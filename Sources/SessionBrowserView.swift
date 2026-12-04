@@ -7,7 +7,11 @@ struct SessionBrowserView: View {
     @State private var searchText = ""
     @State private var selectedCWD = ""
     @State private var recentOnly = true
-    @State private var selectedSession: CodexSession?
+    @State private var selectedID: String?
+    @State private var renameTarget: CodexSession?
+    private var selectedSession: CodexSession? {
+        filteredSessions.first { $0.id == selectedID }
+    }
     @State private var copied = false
     @State private var resumeError: String?
     @State private var isLaunchingResume = false
@@ -94,9 +98,9 @@ struct SessionBrowserView: View {
                     .foregroundStyle(.red)
             }
 
-            List(filteredSessions, selection: $selectedSession) { session in
+            List(filteredSessions, selection: $selectedID) { session in
                 SessionRow(session: session)
-                    .tag(session)
+                    .tag(session.id)
             }
             .overlay {
                 if !store.isLoading && filteredSessions.isEmpty {
@@ -130,9 +134,12 @@ struct SessionBrowserView: View {
                     copied = true
                 } openProject: {
                     NSWorkspace.shared.open(URL(fileURLWithPath: session.cwd))
+                } renameSession: {
+                    renameTarget = session
                 } deleteSession: {
                     deletionRequest = .single(session)
                 }
+                .disabled(store.isLoading || store.isDeleting)
                 .alert(L10n.tr("无法续接会话"), isPresented: Binding(
                     get: { resumeError != nil },
                     set: { if !$0 { resumeError = nil } }
@@ -152,7 +159,10 @@ struct SessionBrowserView: View {
         .padding(16)
         .frame(width: 700, height: 620)
         .task { await store.refresh() }
-        .onChange(of: selectedSession) { _ in
+        .sheet(item: $renameTarget) { session in
+            RenameSessionView(session: session, store: store)
+        }
+        .onChange(of: selectedID) { _ in
             copied = false
             resumeError = nil
         }
@@ -165,13 +175,65 @@ struct SessionBrowserView: View {
                         let didDelete = await store.delete(request.sessions)
                         if didDelete, let selectedSession,
                            request.sessions.contains(where: { $0.id == selectedSession.id }) {
-                            self.selectedSession = nil
+                            self.selectedID = nil
                         }
                     }
                 },
                 secondaryButton: .cancel(Text(L10n.tr("取消")))
             )
         }
+    }
+}
+
+private struct RenameSessionView: View {
+    @Environment(\.dismiss) private var dismiss
+    let session: CodexSession
+    let store: SessionStore
+    @State private var title: String
+    @State private var saving = false
+    @State private var errorMessage: String?
+
+    init(session: CodexSession, store: SessionStore) {
+        self.session = session
+        self.store = store
+        _title = State(initialValue: session.displayTitle)
+    }
+
+    var body: some View {
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.tr("重命名会话")).font(.headline)
+            TextField(L10n.tr("会话标题"), text: $title)
+                .textFieldStyle(.roundedBorder)
+            if let errorMessage {
+                Text(errorMessage).foregroundStyle(.red)
+            }
+            HStack {
+                if saving { ProgressView().controlSize(.small) }
+                Spacer()
+                Button(L10n.tr("取消")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(L10n.tr("保存")) {
+                    saving = true
+                    errorMessage = nil
+                    Task {
+                        do {
+                            try await store.rename(session, to: name)
+                            dismiss()
+                        } catch {
+                            errorMessage = error.localizedDescription
+                            saving = false
+                        }
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(name.isEmpty || name == session.name)
+            }
+        }
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
+        .padding(20)
+        .frame(width: 400)
     }
 }
 
@@ -215,6 +277,7 @@ private struct SessionDetail: View {
     let resume: () -> Void
     let copyCommand: () -> Void
     let openProject: () -> Void
+    let renameSession: () -> Void
     let deleteSession: () -> Void
 
     var body: some View {
@@ -232,6 +295,7 @@ private struct SessionDetail: View {
                 .help(copied ? L10n.tr("已复制续接命令") : L10n.tr("复制续接命令"))
                 .accessibilityLabel(copied ? L10n.tr("已复制续接命令") : L10n.tr("复制续接命令"))
                 Button(L10n.tr("打开项目目录"), action: openProject)
+                Button(L10n.tr("重命名…"), action: renameSession)
                 Button(L10n.tr("删除会话…"), role: .destructive, action: deleteSession)
             }
             Text(L10n.tr("在终端打开所选会话；复制按钮可手动运行命令。"))

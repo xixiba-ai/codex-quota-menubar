@@ -43,8 +43,8 @@ final class DocumentationSnapshots: XCTestCase {
                 to: output.appendingPathComponent("help-\(suffix).png")
             )
             try render(
-                AboutView(currentTag: "1.0.0-preview.4"),
-                size: NSSize(width: 438, height: 290),
+                AboutView(currentTag: "1.0.0-preview.4", updater: AppUpdateCoordinator(currentTag: "1.0.0-preview.4")),
+                size: NSSize(width: 438, height: 430),
                 to: output.appendingPathComponent("about-\(suffix).png")
             )
             try render(

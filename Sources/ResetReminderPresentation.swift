@@ -42,3 +42,50 @@ final class ResetReminderMenuRow: NSView {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
+
+extension ReminderRGB {
+    var nsColor: NSColor { NSColor(srgbRed: red, green: green, blue: blue, alpha: 1) }
+    init?(nsColor: NSColor) {
+        guard let rgb = nsColor.usingColorSpace(.sRGB) else { return nil }
+        self.init(red: Double(rgb.redComponent), green: Double(rgb.greenComponent), blue: Double(rgb.blueComponent))
+        guard isValid else { return nil }
+    }
+}
+
+extension CreditExpirationReminderStatus {
+    var statusText: String {
+        switch self {
+        case .disabled: return L10n.tr("重置卡到期提醒已关闭")
+        case .unavailable: return L10n.tr("当前没有可用重置卡")
+        case .unknown: return L10n.tr("未提供可用重置卡的未来到期明细")
+        case .normal(let deadline): return L10n.tr("已知可用重置卡到期：\(Self.date(deadline))")
+        case .expiring(let deadline): return L10n.tr("重置卡即将到期：\(Self.date(deadline))")
+        }
+    }
+    private static func date(_ value: Date) -> String {
+        value.formatted(.dateTime.year().month().day().hour().minute().locale(L10n.locale))
+    }
+}
+
+extension QuotaReminderEvaluation {
+    var statusBarColor: NSColor? {
+        switch source {
+        case .credit: return creditColor.nsColor
+        case .week: return weekTier.color
+        case nil: return nil
+        }
+    }
+    var sourceText: String {
+        switch source {
+        case .credit: return L10n.tr("状态栏颜色来源：重置卡到期") + " · " + creditStatus.statusText
+        case .week:
+            var text = L10n.tr("状态栏颜色来源：长期／周额度重置") + " · " + weekTier.statusText
+            if let weekDeadline {
+                let date = weekDeadline.formatted(.dateTime.year().month().day().hour().minute().locale(L10n.locale))
+                text += " · " + L10n.tr("周额度重置时间：\(date)")
+            }
+            return text
+        case nil: return L10n.tr("状态栏颜色：正常（没有触发提醒）")
+        }
+    }
+}

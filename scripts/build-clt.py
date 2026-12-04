@@ -70,6 +70,22 @@ def resources(app, work):
     return {'source': manifest, 'bundle': generated, 'method': 'iconutil from source PNGs; named PNG status resources; no reused Assets.car'}
 
 
+def build_helper(app, work):
+    work.mkdir(parents=True, exist_ok=True)
+    sdk = sdk_path()
+    for arch in ('arm64', 'x86_64'):
+        command = compiler(sdk, work / f'modules-{arch}') + [
+            '-O', '-whole-module-optimization', '-target', f'{arch}-apple-macos13.0',
+            'Sources/UpdateInstallation.swift', 'Helpers/UpdateInstallerMain.swift',
+            '-o', str(work / f'updater-{arch}')]
+        run_logged(command, work / f'helper-{arch}.log')
+    binary = app / 'Contents/Helpers/CodexQuotaUpdater'
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(['lipo', '-create', str(work / 'updater-arm64'), str(work / 'updater-x86_64'), '-output', str(binary)], check=True)
+    binary.chmod(0o755)
+    subprocess.run(['codesign', '--force', '--sign', '-', '--identifier', 'com.example.CodexQuotaMenuBar.Updater', str(binary)], check=True)
+
+
 def build(args):
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -81,7 +97,7 @@ def build(args):
     def compile_arch(arch):
         command = compiler(sdk, work / f'modules-{arch}') + [
             '-O', '-whole-module-optimization', '-module-name', 'Codex_Quota',
-            '-target', f'{arch}-apple-macos13.0', *sources, '-o', str(work / f'CodexQuota-{arch}')]
+            '-target', f'{arch}-apple-macos13.0', *(['-D', 'SETTINGS_PREVIEW'] if args.settings_preview else []), *sources, '-o', str(work / f'CodexQuota-{arch}')]
         run_logged(command, work / f'build-{arch}.log')
     with ThreadPoolExecutor(max_workers=2) as executor:
         list(executor.map(compile_arch, ('arm64', 'x86_64')))
@@ -89,14 +105,15 @@ def build(args):
     binary.parent.mkdir(parents=True)
     subprocess.run(['lipo', '-create', str(work / 'CodexQuota-arm64'), str(work / 'CodexQuota-x86_64'), '-output', str(binary)], check=True)
     binary.chmod(0o755)
+    build_helper(app, work / "helper")
     resource_manifest = resources(app, work)
     info = {
         'CFBundleDevelopmentRegion': 'en', 'CFBundleDisplayName': 'Codex Quota',
         'CFBundleExecutable': 'Codex Quota', 'CFBundleIconFile': 'AppIcon.icns',
-        'CFBundleIdentifier': 'com.example.CodexQuotaMenuBar', 'CFBundleInfoDictionaryVersion': '6.0',
+        'CFBundleIdentifier': 'com.example.CodexQuotaMenuBar.SettingsPreview' if args.settings_preview else 'com.example.CodexQuotaMenuBar', 'CFBundleInfoDictionaryVersion': '6.0',
         'CFBundleName': 'Codex Quota', 'CFBundlePackageType': 'APPL', 'CFBundleSupportedPlatforms': ['MacOSX'],
         'CFBundleShortVersionString': args.version.split('-')[0], 'CFBundleVersion': args.build,
-        'CodexQuotaReleaseVersion': args.version, 'CodexQuotaSourceCommit': args.commit,
+        'CodexQuotaReleaseVersion': args.version, 'CodexQuotaSourceCommit': args.commit, 'CodexQuotaUpdateProtocol': 1,
         'LSMinimumSystemVersion': '13.0', 'LSUIElement': True,
     }
     (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
@@ -111,6 +128,8 @@ def verify(args):
     work.mkdir(parents=True, exist_ok=True)
     sdk = sdk_path()
     suites = [
+        ('credit-reminder', 'CREDIT_REMINDER_CLI_TEST', ['Sources/ResetReminder.swift', 'Sources/CreditExpirationReminder.swift', 'Sources/ResetReminderPresentation.swift', 'Sources/UsageModels.swift', 'Sources/Localization.swift', 'Tests/CreditExpirationReminderTests.swift']),
+        ('app-update', 'UPDATE_CLI_TEST', ['Sources/AppUpdateChecker.swift', 'Sources/UpdateHTTPClient.swift', 'Sources/UpdateInstallation.swift', 'Tests/UpdateCLITests.swift']),
         ('reset-reminder', 'RESET_REMINDER_CLI_TEST', ['Sources/ResetReminder.swift', 'Sources/UsageModels.swift', 'Sources/Localization.swift', 'Tests/ResetReminderTests.swift']),
         ('codex-reset', 'CODEX_RESET_CLI_TEST', ['Sources/CodexResetMonitor.swift', 'Sources/Localization.swift', 'Tests/CodexResetMonitorTests.swift']),
     ]
@@ -132,11 +151,17 @@ def main():
     release.add_argument('--version', required=True)
     release.add_argument('--build', required=True)
     release.add_argument('--commit', required=True)
+    release.add_argument('--settings-preview', action='store_true', help='Separate offline settings bundle ID and fixture data; no CLI/scheduler startup')
+    helper = sub.add_parser('helper')
+    helper.add_argument('--app', type=Path, required=True)
+    helper.add_argument('--work', type=Path, required=True)
     checks = sub.add_parser('verify')
     checks.add_argument('--work', type=Path, required=True)
     args = parser.parse_args()
     if args.command == 'build':
         build(args)
+    elif args.command == 'helper':
+        build_helper(args.app.resolve(), args.work.resolve())
     else:
         verify(args)
 

@@ -29,6 +29,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let offlinePreview = false
 #endif
     let resetReminder = ResetReminderStore()
+    let creditReminder = CreditExpirationReminderStore()
     let sessionStore = SessionStore()
 #if SETTINGS_PREVIEW
     let codexResetMonitor = CodexResetMonitor(client: CodexResetPreviewClient(), notifications: CodexResetPreviewNotifications(), schedulesAutomatically: false)
@@ -38,6 +39,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     let autoRefreshScheduler = AutoRefreshScheduler()
     private var statusItem: NSStatusItem?
     private var reminderObservation: AnyCancellable?
+    private var creditReminderObservation: AnyCancellable?
     private var settingsWindow: NSWindow?
     private var languageObservation: AnyCancellable?
     private var stateObservation: AnyCancellable?
@@ -56,6 +58,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let codexResetSummaryItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let codexResetSourceItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let codexResetSeparator = NSMenuItem.separator()
+    private let appUpdater = AppUpdateCoordinator()
     private var aboutWindow: NSWindow?
     private var sessionPanel: NSPanel?
     private var helpWindow: NSWindow?
@@ -65,7 +68,17 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         // Unit tests must not launch the real CLI or restore scheduled activity.
         guard NSClassFromString("XCTestCase") == nil else { return }
         configureStatusItem()
+        UpdateInstallation.acknowledgeLaunch()
+        if let index = ProcessInfo.processInfo.arguments.firstIndex(of: "--quota-update-recovered"), ProcessInfo.processInfo.arguments.indices.contains(index + 1) {
+            let alert = NSAlert()
+            alert.messageText = L10n.tr("更新未完成，已保留旧版本")
+            alert.informativeText = L10n.tr("请重试或手动下载更新。恢复记录：") + "\n" + ProcessInfo.processInfo.arguments[index + 1]
+            alert.runModal()
+        }
         reminderObservation = resetReminder.$configuration.sink { [weak self] _ in
+            Task { @MainActor in self?.renderStatusItem() }
+        }
+        creditReminderObservation = creditReminder.$configuration.sink { [weak self] _ in
             Task { @MainActor in self?.renderStatusItem() }
         }
         languageObservation = AppLanguageStore.shared.$selection.sink { [weak self] _ in
@@ -104,6 +117,12 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if offlinePreview {
             // Separate preview bundle ID isolates defaults; no scheduler, CLI, X, or notification startup.
             Task {
+                #if SETTINGS_PREVIEW
+                let previewArgs = ProcessInfo.processInfo.arguments
+                if previewArgs.contains("--preview-credit-first") { creditReminder.update { $0.conflictMode = .fixedPriority; $0.priority = .credit } }
+                if previewArgs.contains("--preview-week-first") { creditReminder.update { $0.conflictMode = .fixedPriority; $0.priority = .week } }
+                if previewArgs.contains("--preview-nearest") { creditReminder.update { $0.conflictMode = .nearest } }
+                #endif
                 await store.refresh()
                 codexResetMonitor.setEnabled(true)
                 codexResetMonitor.startIfEnabled()
@@ -214,10 +233,11 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         statusItem?.button?.toolTip = store.freshnessText()
         // Clear every prior appearance first, including when reminders are disabled or data disappears.
         statusItem?.button?.attributedTitle = NSAttributedString(string: "")
-        [shortTermItem, longTermItem].forEach { $0.attributedTitle = nil; $0.view = nil; $0.toolTip = nil }
+        [shortTermItem, longTermItem, resetCreditsItem].forEach { $0.attributedTitle = nil; $0.view = nil; $0.toolTip = nil }
         let now = Date.now
-        let tier = ResetReminderPolicy.tier(resetAt: store.snapshot?.longTermResetWindow?.resetsAt,
-                                           now: now, configuration: resetReminder.configuration)
+        let reminders = QuotaReminderPolicy.evaluate(snapshot: store.snapshot, now: now,
+            week: resetReminder.configuration, credit: creditReminder.configuration)
+        let tier = reminders.weekTier
         guard let snapshot = store.snapshot else {
             let message = store.errorMessage
             statusItem?.button?.title = message == nil ? L10n.tr("读取中…") : L10n.tr("额度不可用")
@@ -254,7 +274,17 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if resetReminder.configuration.isEnabled, snapshot.longTermResetWindow != nil {
             statusItem?.button?.toolTip = freshnessItem.title + " · " + tier.statusText
         }
-        if let color = tier.color, let button = statusItem?.button {
+        if reminders.creditStatus.activeDeadline != nil {
+            let color = creditReminder.configuration.color.nsColor
+            resetCreditsItem.attributedTitle = NSAttributedString(string: resetCreditsItem.title, attributes: [.foregroundColor: color])
+            resetCreditsItem.view = ResetReminderMenuRow(title: resetCreditsItem.title, color: color)
+            // The triggering future card can differ from an old expired record in
+            // the summary. Always identify the actual reminder deadline here.
+            resetCreditsItem.toolTip = reminders.creditStatus.statusText
+            resetCreditsItem.view?.toolTip = reminders.creditStatus.statusText
+        }
+        statusItem?.button?.toolTip = freshnessItem.title + " · " + reminders.sourceText
+        if let color = reminders.statusBarColor, let button = statusItem?.button {
             button.attributedTitle = NSAttributedString(string: statusTitle, attributes: [.foregroundColor: color])
         }
         sourceItem.title = snapshot.localizedSourceDescription
@@ -281,6 +311,10 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             "toolTip": statusItem?.button?.toolTip ?? "",
             "remindersEnabled": resetReminder.configuration.isEnabled,
             "redHours": resetReminder.configuration.redHours, "orangeHours": resetReminder.configuration.orangeHours,
+            "creditReminderEnabled": creditReminder.configuration.isEnabled,
+            "creditReminderHours": creditReminder.configuration.hours,
+            "conflictMode": creditReminder.configuration.conflictMode.rawValue,
+            "priority": creditReminder.configuration.priority.rawValue,
             "offline": true]
         if let data = try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: URL(fileURLWithPath: args[index + 1]), options: .atomic)
@@ -338,7 +372,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: QuotaSettingsView(
             store: store, scheduler: autoRefreshScheduler, codexReset: codexResetMonitor,
-            reminder: resetReminder, language: .shared,
+            reminder: resetReminder, creditReminder: creditReminder, language: .shared,
             actions: QuotaSettingsActions(
                 refresh: { [weak self] in self?.refresh() },
                 editSchedule: { [weak self] in self?.editAutoRefreshSchedule() },
@@ -407,11 +441,11 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 438, height: 290),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 438, height: 430),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = L10n.tr("关于与更新")
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: AboutView())
+        window.contentView = NSHostingView(rootView: AboutView(updater: appUpdater))
         window.center()
         aboutWindow = window
         window.makeKeyAndOrderFront(nil)
@@ -459,10 +493,16 @@ final class SettingsPreviewUsageDataSource: UsageDataSource {
         if args.contains("--preview-no-data") { throw UsageDataSourceError.invalidResponse }
         let index = args.firstIndex(of: "--preview-hours")
         let hours = index.flatMap { args.indices.contains($0 + 1) ? Double(args[$0 + 1]) : nil } ?? 12
+        let cardIndex = args.firstIndex(of: "--preview-card-hours")
+        let cardHours = cardIndex.flatMap { args.indices.contains($0 + 1) ? Double(args[$0 + 1]) : nil } ?? 48
         let weekly = UsageWindow(remainingPercent: 55, resetsAt: .now.addingTimeInterval(hours * 3600), windowDurationMinutes: 10080)
         return CodexUsageSnapshot(shortTerm: args.contains("--preview-weekly") ? weekly : UsageWindow(remainingPercent: 65, resetsAt: .now.addingTimeInterval(2 * 3600), windowDurationMinutes: 300),
                                   longTerm: args.contains("--preview-weekly") ? nil : weekly,
-                                  updatedAt: .now, sourceDescription: "Sample data")
+                                  updatedAt: .now, sourceDescription: "Sample data",
+                                  rateLimitResetCredits: RateLimitResetCreditsSummary(availableCount: 2, credits: [
+                                    RateLimitResetCredit(id: "preview-card", resetType: "rate_limit", status: "available", expiresAt: .now.addingTimeInterval(cardHours * 3600)),
+                                    RateLimitResetCredit(id: "preview-no-expiry", resetType: "rate_limit", status: "available", expiresAt: nil)
+                                  ]))
     }
 }
 #endif

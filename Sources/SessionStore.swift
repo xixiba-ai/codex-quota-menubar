@@ -28,6 +28,13 @@ final class SessionStore: ObservableObject {
         }
     }
 
+    func rename(_ session: CodexSession, to name: String) async throws {
+        try await dataSource.renameSession(id: session.id, name: name)
+        if let index = sessions.firstIndex(where: { $0.id == session.id }) {
+            sessions[index].name = name
+        }
+    }
+
     func stop() { dataSource.stop() }
 
     func delete(_ session: CodexSession) async -> Bool {

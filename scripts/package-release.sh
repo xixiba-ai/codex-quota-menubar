@@ -4,7 +4,7 @@ set -euo pipefail
 # Build only committed files in an isolated directory. Never reuse the local app or staging area.
 ROOT="${0:A:h:h}"
 VERSION="${1:?Usage: package-release.sh VERSION [BUILD_NUMBER]}"
-BUILD_NUMBER="${2:-7}"
+BUILD_NUMBER="${2:-9}"
 if ! [[ "$VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$' && "$BUILD_NUMBER" =~ '^[0-9]+$' ]]; then
   print -u2 'Invalid version or build number.'
   exit 1
@@ -92,6 +92,7 @@ EOF
 # Strip debug records, then seal the bundle without using a personal signing identity.
 xcrun strip -S "$APP/Contents/MacOS/Codex Quota"
 codesign --force --sign - --identifier com.example.CodexQuotaMenuBar "$APP"
+codesign --verify --strict "$APP/Contents/Helpers/CodexQuotaUpdater"
 codesign --verify --deep --strict "$APP"
 
 python3 - "$WORK_DIR/staging" "$APP_VERSION" "$BUILD_NUMBER" "$VERSION" <<'PY'
@@ -102,9 +103,15 @@ root = Path(sys.argv[1])
 app = root / 'Codex Quota.app'
 architectures = subprocess.check_output(['lipo', '-archs', str(app / 'Contents/MacOS/Codex Quota')], text=True).split()
 assert set(architectures) == {'arm64', 'x86_64'}, architectures
+helper = app / 'Contents/Helpers/CodexQuotaUpdater'
+helper_architectures = subprocess.check_output(['lipo', '-archs', str(helper)], text=True).split()
+assert set(helper_architectures) == {'arm64', 'x86_64'}, helper_architectures
+helper_build = subprocess.check_output(['xcrun', 'vtool', '-show-build', str(helper)], text=True)
+assert len(re.findall(r'minos\s+13\.0(?:\.0)?\s', helper_build)) == 2, helper_build
 with (app / 'Contents/Info.plist').open('rb') as source:
     info = plistlib.load(source)
 assert (root / "RESOURCE-MANIFEST.json").is_file()
+assert info['CodexQuotaUpdateProtocol'] == 1
 assert info['CFBundleIdentifier'] == 'com.example.CodexQuotaMenuBar'
 assert info['CFBundleShortVersionString'] == sys.argv[2]
 assert info['CFBundleVersion'] == sys.argv[3]

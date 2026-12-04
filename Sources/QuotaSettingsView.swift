@@ -14,19 +14,23 @@ struct QuotaSettingsView: View {
     @ObservedObject var scheduler: AutoRefreshScheduler
     @ObservedObject var codexReset: CodexResetMonitor
     @ObservedObject var reminder: ResetReminderStore
+    @ObservedObject var creditReminder: CreditExpirationReminderStore
     @ObservedObject var language: AppLanguageStore
     let actions: QuotaSettingsActions
     var offlinePreview = false
     @State private var redHours: String
     @State private var orangeHours: String
     @State private var saved = false
+    @State private var creditHours: String
+    @State private var creditSaved = false
 
     init(store: QuotaStore, scheduler: AutoRefreshScheduler, codexReset: CodexResetMonitor,
-         reminder: ResetReminderStore, language: AppLanguageStore, actions: QuotaSettingsActions,
+         reminder: ResetReminderStore, creditReminder: CreditExpirationReminderStore, language: AppLanguageStore, actions: QuotaSettingsActions,
          offlinePreview: Bool = false) {
         self.store = store; self.scheduler = scheduler; self.codexReset = codexReset
-        self.reminder = reminder; self.language = language; self.actions = actions
+        self.reminder = reminder; self.creditReminder = creditReminder; self.language = language; self.actions = actions
         self.offlinePreview = offlinePreview
+        _creditHours = State(initialValue: String(creditReminder.configuration.hours))
         _redHours = State(initialValue: String(reminder.configuration.redHours))
         _orangeHours = State(initialValue: String(reminder.configuration.orangeHours))
     }
@@ -36,6 +40,13 @@ struct QuotaSettingsView: View {
               let orange = Int(orangeHours.trimmingCharacters(in: .whitespaces)) else { return nil }
         let value = ResetReminderConfiguration(isEnabled: reminder.configuration.isEnabled, redHours: red, orangeHours: orange)
         return value.isValid ? value : nil
+    }
+
+    private var creditCandidate: CreditExpirationReminderConfiguration? {
+        guard let hours = Int(creditHours.trimmingCharacters(in: .whitespacesAndNewlines)), hours > 0 else { return nil }
+        var candidate = creditReminder.configuration
+        candidate.hours = hours
+        return candidate.isValid ? candidate : nil
     }
 
     var body: some View {
@@ -55,7 +66,9 @@ struct QuotaSettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             TabView {
-                page { general }
+                page {
+                    TimelineView(.periodic(from: .now, by: 30)) { context in general(now: context.date) }
+                }
                     .tabItem { Label(L10n.tr("通用"), systemImage: "gearshape") }
                 page { automation }
                     .tabItem { Label(L10n.tr("自动使用与通知"), systemImage: "clock.arrow.circlepath") }
@@ -87,7 +100,7 @@ struct QuotaSettingsView: View {
         }
     }
 
-    private var general: some View {
+    private func general(now: Date) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             card(L10n.tr("长期／周额度重置提醒"), icon: "calendar.badge.clock") {
                 Toggle(L10n.tr("启用颜色提醒"), isOn: Binding(
@@ -114,11 +127,76 @@ struct QuotaSettingsView: View {
                 Text(L10n.tr("小于红色阈值显示红色；从红色阈值起、小于橙色阈值显示橙色；其余保持正常。"))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 let tier = ResetReminderPolicy.tier(resetAt: store.snapshot?.longTermResetWindow?.resetsAt,
-                                                   now: .now, configuration: reminder.configuration)
+                                                   now: now, configuration: reminder.configuration)
                 Label(tier.statusText, systemImage: "circle.fill")
                     .font(.callout).foregroundStyle(Color(nsColor: tier.color ?? .labelColor))
                 Text(L10n.tr("到期后保持“等待新周期确认”，直到读取到新的长期重置时间。"))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            card(L10n.tr("重置卡到期提醒"), icon: "ticket") {
+                Toggle(L10n.tr("启用重置卡到期颜色提醒"), isOn: Binding(
+                    get: { creditReminder.configuration.isEnabled },
+                    set: { enabled in creditReminder.update { $0.isEnabled = enabled } }
+                ))
+                Text(L10n.tr("只使用本账户实际可用重置卡的未来到期时间；数量或到期明细未知时不推算。"))
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 12) {
+                    Text(L10n.tr("剩余不超过"))
+                    TextField("", text: $creditHours).frame(width: 64).textFieldStyle(.roundedBorder)
+                        .accessibilityLabel(L10n.tr("重置卡提醒阈值（小时）"))
+                    Text(L10n.tr("小时"))
+                    Button(L10n.tr("保存阈值")) {
+                        if let creditCandidate, creditReminder.save(creditCandidate) { creditSaved = true }
+                    }
+                    .disabled(creditCandidate == nil || creditCandidate == creditReminder.configuration)
+                    if creditSaved { Text(L10n.tr("已保存")).font(.caption).foregroundStyle(.secondary) }
+                }
+                .disabled(!creditReminder.configuration.isEnabled)
+                if creditCandidate == nil {
+                    Text(L10n.tr("请输入正整数小时。"))
+                        .font(.caption).foregroundStyle(.red)
+                }
+                ColorPicker(L10n.tr("重置卡提醒颜色"), selection: Binding(
+                    get: { Color(nsColor: creditReminder.configuration.color.nsColor) },
+                    set: { selected in
+                        if let color = ReminderRGB(nsColor: NSColor(selected)) { creditReminder.update { $0.color = color } }
+                    }
+                ), supportsOpacity: false)
+                    .disabled(!creditReminder.configuration.isEnabled)
+                    .frame(maxWidth: 330)
+                let status = CreditExpirationReminderPolicy.status(summary: store.snapshot?.rateLimitResetCredits,
+                                                                  now: now, configuration: creditReminder.configuration)
+                Label(status.statusText, systemImage: "circle.fill")
+                    .font(.callout)
+                    .foregroundStyle(Color(nsColor: status.activeDeadline != nil ? creditReminder.configuration.color.nsColor : .labelColor))
+                Text(L10n.tr("默认 72 小时、紫色。多张卡取最早的未来到期时间；已过期、已使用或没有到期日期的记录不触发。"))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            card(L10n.tr("状态栏颜色冲突"), icon: "paintpalette") {
+                Picker(L10n.tr("两种提醒同时触发时"), selection: Binding(
+                    get: { creditReminder.configuration.conflictMode },
+                    set: { mode in creditReminder.update { $0.conflictMode = mode } }
+                )) {
+                    Text(L10n.tr("优先显示时间更近的事项")).tag(ReminderConflictMode.nearest)
+                    Text(L10n.tr("按固定优先级显示")).tag(ReminderConflictMode.fixedPriority)
+                }
+                if creditReminder.configuration.conflictMode == .fixedPriority {
+                    Picker(L10n.tr("优先事项"), selection: Binding(
+                        get: { creditReminder.configuration.priority },
+                        set: { priority in creditReminder.update { $0.priority = priority } }
+                    )) {
+                        Text(L10n.tr("重置卡到期")).tag(ReminderPriority.credit)
+                        Text(L10n.tr("长期／周额度重置")).tag(ReminderPriority.week)
+                    }
+                }
+                Text(L10n.tr("仅影响状态栏颜色；菜单中的重置卡和周额度各保留自己的提醒颜色。优先项未触发时显示另一项。"))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(L10n.tr("按时间比较时，同一时刻重置卡优先；周重置已过期并等待确认时，先显示即将到期的可用卡。固定优先级仍遵循你的选择。"))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                let evaluation = QuotaReminderPolicy.evaluate(snapshot: store.snapshot, now: now,
+                    week: reminder.configuration, credit: creditReminder.configuration)
+                Label(evaluation.sourceText, systemImage: "circle.fill")
+                    .font(.callout).foregroundStyle(Color(nsColor: evaluation.statusBarColor ?? .labelColor))
             }
             card(L10n.tr("额度数据"), icon: "gauge.with.dots.needle.50percent") {
                 HStack {
@@ -143,6 +221,7 @@ struct QuotaSettingsView: View {
         }
         .onChange(of: redHours) { _ in saved = false }
         .onChange(of: orangeHours) { _ in saved = false }
+        .onChange(of: creditHours) { _ in creditSaved = false }
     }
 
     private func thresholdField(_ title: String, value: Binding<String>, color: Color) -> some View {

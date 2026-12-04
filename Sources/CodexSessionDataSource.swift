@@ -55,6 +55,11 @@ final class CodexSessionDataSource {
         return sessions
     }
 
+    func renameSession(id: String, name: String) async throws {
+        try await startIfNeeded()
+        _ = try await request(method: "thread/name/set", params: ["threadId": id, "name": name])
+    }
+
     func deleteSession(id: String) async throws {
         try await startIfNeeded()
         _ = try await request(method: "thread/delete", params: ["threadId": id])

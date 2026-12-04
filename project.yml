@@ -10,14 +10,14 @@ settings:
   base:
     PRODUCT_NAME: Codex Quota
     PRODUCT_BUNDLE_IDENTIFIER: com.example.CodexQuotaMenuBar
-    MARKETING_VERSION: 1.0.0
-    CURRENT_PROJECT_VERSION: 7
+    MARKETING_VERSION: 1.0.1
+    CURRENT_PROJECT_VERSION: 9
     SWIFT_VERSION: 5.0
     GENERATE_INFOPLIST_FILE: YES
     INFOPLIST_KEY_CFBundleDisplayName: Codex Quota
     INFOPLIST_KEY_LSUIElement: YES
     INFOPLIST_FILE: Config/AppInfo.plist
-    CODEX_QUOTA_RELEASE_VERSION: 1.0.0
+    CODEX_QUOTA_RELEASE_VERSION: 1.0.1-preview.2
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 
 targets:
@@ -34,6 +34,17 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.CodexQuotaMenuBar
         CODE_SIGN_STYLE: Automatic
         CODE_SIGNING_ALLOWED: NO
+    postBuildScripts:
+      - name: Build Updater
+        script: |
+          cd "$SRCROOT"
+          /usr/bin/python3 scripts/build-clt.py helper --app "$TARGET_BUILD_DIR/$FULL_PRODUCT_NAME" --work "$DERIVED_FILE_DIR/updater"
+        inputFiles:
+          - $(SRCROOT)/Sources/UpdateInstallation.swift
+          - $(SRCROOT)/Helpers/UpdateInstallerMain.swift
+          - $(SRCROOT)/scripts/build-clt.py
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/CodexQuotaUpdater
     scheme:
       testTargets:
         - CodexQuotaMenuBarTests

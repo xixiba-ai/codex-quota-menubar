@@ -1,4 +1,4 @@
-# Install Codex Quota 1.0.0
+# Install Codex Quota 1.0.1-preview.2
 
 **English** | [简体中文](INSTALL.md)
 
@@ -19,7 +19,7 @@ The app supports English and Simplified Chinese, following the system language b
 
 ## macOS prompts on first launch
 
-Version 1.0.0 **has no Apple Developer ID signature and has not been notarized by Apple**. Its ad-hoc signature provides local integrity checking, not developer identity verification. macOS may display a warning that the developer cannot be verified or that Apple cannot check the app for malicious software.
+Version 1.0.1-preview.2 **has no Apple Developer ID signature and has not been notarized by Apple**. Its ad-hoc signature provides local integrity checking, not developer identity verification. macOS may display a warning that the developer cannot be verified or that Apple cannot check the app for malicious software.
 
 After confirming the download source and checking the file, if you decide to proceed, try opening the app once. Then open **System Settings → Privacy & Security**, find **Open Anyway** for this app, and follow the system prompts. Organization-managed Macs may not allow this exception.
 
@@ -54,4 +54,4 @@ The project uses the **MIT License**. The full license is included at the root o
 
 ## Check for a newer version
 
-Choose **Settings → Tools & Help → About & Updates… → Check for Updates**. If a newer release is available, open its release page, download the DMG, and replace the app in Applications after quitting it. Your existing language and scheduling preferences are retained. The app checks only when requested and does not install updates automatically.
+Choose **Settings → Tools & Help → About & Updates… → Check for Updates**. If a compatible newer release is available, click **Update & Restart** to download, verify, install and restart once, preserving your language and scheduling preferences. Downloads can be cancelled; closing the window leaves the single download running. Installation requires a writable app in `/Applications` or `~/Applications`. macOS may still ask you to confirm opening an ad-hoc signed app. The updater keeps quarantine and does not elevate privileges. If automatic installation is unavailable, download the DMG from the release page and replace the app after quitting. See the README for retained backups and rollback limits.

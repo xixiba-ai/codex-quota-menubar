@@ -6,6 +6,8 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>CodexQuotaUpdateProtocol</key>
+	<integer>1</integer>
 	<key>CodexQuotaReleaseVersion</key>
 	<string>$(CODEX_QUOTA_RELEASE_VERSION)</string>
 </dict>

@@ -63,6 +63,33 @@ struct AppVersion: Comparable, Equatable {
 struct AppRelease: Equatable {
     let tag: String
     let url: URL
+    var assets: [AppReleaseAsset] = []
+
+    var updateAssets: (image: AppReleaseAsset, checksums: AppReleaseAsset)? {
+        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        let imageName = "Codex-Quota-\(version)-universal.dmg"
+        let images = assets.filter { $0.name == imageName && $0.isValid(tag: tag) }
+        let manifests = assets.filter { $0.name == "SHA256SUMS.txt" && $0.isValid(tag: tag) }
+        guard images.count == 1, manifests.count == 1 else { return nil }
+        return (images[0], manifests[0])
+    }
+}
+
+struct AppReleaseAsset: Decodable, Equatable {
+    let name: String
+    let size: Int64
+    let url: URL
+    let digest: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, size, digest
+        case url = "browser_download_url"
+    }
+
+    func isValid(tag: String) -> Bool {
+        let expected = "https://github.com/xixiba-ai/codex-quota-menubar/releases/download/\(tag)/\(name)"
+        return size > 0 && size <= 300 * 1024 * 1024 && url.absoluteString == expected
+    }
 }
 
 enum AppUpdateResult: Equatable {
@@ -80,9 +107,9 @@ struct AppUpdateChecker {
     static let releasesURL = URL(string: "https://github.com/xixiba-ai/codex-quota-menubar/releases")!
     static let apiURL = URL(string: "https://api.github.com/repos/xixiba-ai/codex-quota-menubar/releases?per_page=100")!
 
-    private let session: URLSession
+    private let session: URLSession?
 
-    init(session: URLSession = .shared) { self.session = session }
+    init(session: URLSession? = nil) { self.session = session }
 
     func check(currentTag: String) async throws -> AppUpdateResult {
         guard let current = AppVersion(tag: currentTag) else { throw AppUpdateError.invalidCurrentVersion }
@@ -93,7 +120,10 @@ struct AppUpdateChecker {
 
         let data: Data
         let response: URLResponse
-        do { (data, response) = try await session.data(for: request) }
+        do {
+            if let session { (data, response) = try await session.data(for: request) }
+            else { (data, response) = try await UpdateHTTPClient.metadata(request: request) }
+        }
         catch { throw AppUpdateError.unavailable }
         guard let http = response as? HTTPURLResponse else { throw AppUpdateError.invalidResponse }
         guard http.statusCode == 200 else { throw AppUpdateError.unavailable }
@@ -103,14 +133,14 @@ struct AppUpdateChecker {
 
         let validReleases = releases
             .filter { !$0.draft }
-            .compactMap { release -> (version: AppVersion, release: AppRelease)? in
+            .compactMap { release -> (version: AppVersion, release: AppRelease, isPrerelease: Bool)? in
                 guard let version = AppVersion(tag: release.tagName),
                       let url = Self.releaseURL(for: release.tagName) else { return nil }
-                return (version, AppRelease(tag: release.tagName, url: url))
+                return (version, AppRelease(tag: release.tagName, url: url, assets: release.assets ?? []), release.prerelease ?? false)
             }
         guard !validReleases.isEmpty else { throw AppUpdateError.invalidResponse }
         let newest = validReleases
-            .filter { !current.prerelease.isEmpty || $0.version.prerelease.isEmpty }
+            .filter { !current.prerelease.isEmpty || ($0.version.prerelease.isEmpty && !$0.isPrerelease) }
             .max { $0.version < $1.version }
         guard let newest else { return .upToDate }
         guard newest.version > current else { return .upToDate }
@@ -126,10 +156,12 @@ struct AppUpdateChecker {
     private struct GitHubRelease: Decodable {
         let tagName: String
         let draft: Bool
+        let assets: [AppReleaseAsset]?
+        let prerelease: Bool?
 
         enum CodingKeys: String, CodingKey {
             case tagName = "tag_name"
-            case draft
+            case draft, assets, prerelease
         }
     }
 }

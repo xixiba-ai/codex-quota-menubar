@@ -55,7 +55,7 @@ The project uses XcodeGen for its project definition. If you have XcodeGen insta
 xcodebuild -project CodexQuotaMenuBar.xcodeproj -scheme CodexQuotaMenuBar -configuration Release build
 
 # Package committed source as a universal DMG (requires a clean working tree)
-./scripts/package-release.sh 1.0.0 7
+./scripts/package-release.sh 1.0.1-preview.2 9
 ```
 
 Packaging automatically uses full Xcode when available, otherwise `scripts/build-clt.py` builds arm64 and x86_64 with CLT. The CLT path generates the app icon directly from committed PNGs and copies named status PNGs; it never reuses an installed app or an asset catalog. It records the source commit, build method, and a resource SHA-256 manifest. Set `CODEX_QUOTA_BUILD_SYSTEM=clt` to force that path and `CODEX_QUOTA_CLT_SDK` to select a compatible SDK. The installed macOS 26.5 SDK is preferred because the CLT 27.x SwiftUI SDK needs macro plugins included only with full Xcode. `verify.sh` runs the full XCTest suite with Xcode, or the same-source reminder and Codex Reset CLI checks with CLT.
@@ -99,6 +99,12 @@ A failed read retains the previous values but marks them **stale** inside the me
 When supplied by the service, the menu shows the remaining earned usage-limit resets and their next expiration, updated with quota reads. The service supplies the authoritative count. Partial details show the earliest known expiration; missing details are labeled explicitly. Expiration dates are never inferred.
 
 
+## Reset credit expiration colors
+
+**Settings → General** also includes a separate account reset-credit reminder, on by default: an actual available card with a future expiration at or within **72 hours** uses **purple**. Choose any opaque color and save a positive whole-hour threshold. Multiple cards use the earliest future available expiration. A nonpositive authoritative count, count-only data, undated cards, used cards and passed timestamps never invent an alert. Partial details can still identify an actual known card. The credit row's tooltip names the exact future deadline used for its color.
+
+Credit and weekly rows keep their independent colors. Only the status bar arbitrates a conflict. The default chooses the **nearer future event**; ties favor credits. A past weekly deadline remains “Awaiting a confirmed new cycle” in its weekly row, but yields to an active future credit in nearest mode. Alternatively choose **fixed priority**, then credit or weekly reset; an inactive preferred reminder falls back to the other. Configuration, quota changes and a 30-second clock update the colors and settings preview. Turning reminders off or clearing data restores normal color. The compact percentage/date text, five-hour schedule and automatic-use rules do not change. These are actual account credits, independent of third-party Codex Reset reports. Existing weekly settings are preserved under their original preference key.
+
 ## Codex Reset notifications
 
 **Settings → Automation & Notifications → Codex Reset notifications** reads the public `https://codex-reset.com/api/timeline` endpoint. Data: [codex-reset.com](https://codex-reset.com/timeline), a third-party source. No X sign-in, cookies, Codex credentials, or user quota data are sent. Requests run at most once per minute, respecting cache freshness and `Retry-After`. Disabled monitoring makes no requests. Existing notification permission is reused; a separate button requests permission only if it has not yet been decided.
@@ -121,7 +127,13 @@ Scheduling checks, trigger reasons, results, and errors go to macOS Unified Logg
 
 ## Version and updates
 
-Open **About & Updates…** from **Settings → Tools & Help** to see the installed release version, MIT license, and GitHub releases link. **Check for Updates** reads the public GitHub release list only when clicked, without Codex credentials or session data. Stable builds check stable releases. New versions open their release page for manual download. This does not install updates automatically.
+Open **About & Updates…** from **Settings → Tools & Help** to see the installed release version, MIT license, and GitHub releases link. **Check for Updates** reads the public GitHub release list only when clicked, without Codex credentials or session data. Stable builds check stable releases. For a newer compatible release, click **Update & Restart** once to download, verify, install and restart while keeping your settings. The app does not update unattended. Downloads are cancellable; closing About does not cancel or create another download. Manual download remains available.
+
+Automatic installation requires a writable app in `/Applications` or `~/Applications`. It verifies the GitHub asset SHA-256 digests and checksum manifest, release version, bundle identifier, host architecture, macOS requirement and strict code-signing integrity before quitting. These checks establish integrity from the GitHub release source; ad-hoc signing is not Developer ID authentication. The updater preserves quarantine and uses normal macOS launch, so macOS can still require confirmation or refuse a launch. There is no privilege escalation or security-setting change.
+
+The source-built helper atomically exchanges complete bundles on the same volume and retains the previous bundle under the Applications folder in `.CodexQuota-update-<token>/`. If the new app exits or does not acknowledge startup, the helper requests a normal exit and rolls back only after that process stops. If it cannot stop, both complete bundles remain and a recovery alert shows their location. Startup acknowledgement confirms only the initial app launch, not continuing health. Backups and interrupted transaction records are retained for manual recovery; automatic cleanup or recovery across a machine shutdown is not yet provided.
+
+The preview release is [1.0.1-preview.2 (build 9)](https://github.com/xixiba-ai/codex-quota-menubar/releases/tag/v1.0.1-preview.2). Its updater applies to future compatible newer releases; the public 1.0.0 app has no startup-acknowledgement protocol and is available through manual download.
 
 ## License
 
