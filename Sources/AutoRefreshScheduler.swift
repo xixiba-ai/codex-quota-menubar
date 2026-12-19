@@ -20,8 +20,13 @@ struct AutoRefreshState: Codable, Equatable {
     /// An internal, persisted id that makes a schedule window idempotent across restarts.
     var lastSuccessfulTriggerTime: Date?
     var lastHandledWindowID: String?
-    /// Minutes after midnight at which an automatic refresh should run.
+    /// Minutes after midnight on Monday through Friday.
     var triggerMinutes: [Int]
+    var restDayMode: AutoRefreshRestDayMode
+    var restDayTriggerMinutes: [Int]
+    var quietHours: AutoRefreshQuietHours?
+    var pausedUntil: Date?
+    var compensationNotBefore: Date?
 
     init(
         autoRefreshEnabled: Bool = false,
@@ -34,7 +39,12 @@ struct AutoRefreshState: Codable, Equatable {
         pendingQuotaResetRetryTime: Date? = nil,
         lastHandledWindowID: String? = nil,
         lastSuccessfulTriggerTime: Date? = nil,
-        triggerMinutes: [Int] = AutoRefreshSchedule.defaultTriggerMinutes
+        triggerMinutes: [Int] = AutoRefreshSchedule.defaultTriggerMinutes,
+        restDayMode: AutoRefreshRestDayMode = .sameAsWorkdays,
+        restDayTriggerMinutes: [Int]? = nil,
+        quietHours: AutoRefreshQuietHours? = nil,
+        pausedUntil: Date? = nil,
+        compensationNotBefore: Date? = nil
     ) {
         self.autoRefreshEnabled = autoRefreshEnabled
         self.lastTriggerTime = lastTriggerTime
@@ -48,12 +58,19 @@ struct AutoRefreshState: Codable, Equatable {
         self.lastHandledWindowID = lastHandledWindowID
         self.triggerMinutes = AutoRefreshSchedule.normalizedTriggerMinutes(triggerMinutes)
             ?? AutoRefreshSchedule.defaultTriggerMinutes
+        self.restDayMode = restDayMode
+        self.restDayTriggerMinutes = AutoRefreshSchedule.normalizedTriggerMinutes(restDayTriggerMinutes ?? [])
+            ?? self.triggerMinutes
+        self.quietHours = quietHours
+        self.pausedUntil = pausedUntil
+        self.compensationNotBefore = compensationNotBefore
     }
 
     private enum CodingKeys: String, CodingKey {
         case autoRefreshEnabled, lastTriggerTime, nextTriggerTime, lastTriggerResult
         case lastTriggerReason, lastFailureKind
         case missedTriggerCount, pendingQuotaResetRetryTime, lastHandledWindowID, triggerMinutes, lastSuccessfulTriggerTime
+        case restDayMode, restDayTriggerMinutes, quietHours, pausedUntil, compensationNotBefore
     }
 
     init(from decoder: Decoder) throws {
@@ -70,8 +87,51 @@ struct AutoRefreshState: Codable, Equatable {
             lastHandledWindowID: try container.decodeIfPresent(String.self, forKey: .lastHandledWindowID),
             lastSuccessfulTriggerTime: try container.decodeIfPresent(Date.self, forKey: .lastSuccessfulTriggerTime),
             triggerMinutes: try container.decodeIfPresent([Int].self, forKey: .triggerMinutes)
-                ?? AutoRefreshSchedule.defaultTriggerMinutes
+                ?? AutoRefreshSchedule.defaultTriggerMinutes,
+            restDayMode: (try? container.decodeIfPresent(AutoRefreshRestDayMode.self, forKey: .restDayMode))
+                ?? .sameAsWorkdays,
+            restDayTriggerMinutes: try? container.decodeIfPresent([Int].self, forKey: .restDayTriggerMinutes),
+            quietHours: try? container.decodeIfPresent(AutoRefreshQuietHours.self, forKey: .quietHours),
+            pausedUntil: try container.decodeIfPresent(Date.self, forKey: .pausedUntil),
+            compensationNotBefore: try container.decodeIfPresent(Date.self, forKey: .compensationNotBefore)
         )
+    }
+}
+
+enum AutoRefreshRestDayMode: String, CaseIterable, Codable {
+    case sameAsWorkdays
+    case custom
+    case disabled
+}
+
+struct AutoRefreshQuietHours: Codable, Equatable {
+    let startMinute: Int
+    let endMinute: Int
+
+    init?(startMinute: Int, endMinute: Int) {
+        guard (0..<1440).contains(startMinute), (0..<1440).contains(endMinute),
+              startMinute != endMinute else { return nil }
+        self.startMinute = startMinute
+        self.endMinute = endMinute
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case startMinute, endMinute
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let start = try values.decode(Int.self, forKey: .startMinute)
+        let end = try values.decode(Int.self, forKey: .endMinute)
+        guard let interval = Self(startMinute: start, endMinute: end) else {
+            throw DecodingError.dataCorruptedError(forKey: .endMinute, in: values, debugDescription: "Invalid quiet hours")
+        }
+        self = interval
+    }
+
+    func contains(_ minute: Int) -> Bool {
+        if startMinute < endMinute { return (startMinute..<endMinute).contains(minute) }
+        return minute >= startMinute || minute < endMinute
     }
 }
 
@@ -160,30 +220,34 @@ enum AutoRefreshSchedule {
     }
 
     static func parseTimeList(_ text: String) -> [Int]? {
-        let parts = text.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard !parts.isEmpty else { return nil }
-
+        let parts = text.components(separatedBy: ",")
         var minutes: [Int] = []
         for part in parts {
-            let components = part.split(separator: ":", omittingEmptySubsequences: false)
-            guard components.count == 2,
-                  components[0].count == 2, components[1].count == 2,
-                  components.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
-                  let hour = Int(components[0]),
-                  let minute = Int(components[1]),
-                  (0..<24).contains(hour),
-                  (0..<60).contains(minute) else {
-                return nil
-            }
-            minutes.append(hour * 60 + minute)
+            guard let minute = parseTime(part) else { return nil }
+            minutes.append(minute)
         }
         return normalizedTriggerMinutes(minutes)
     }
 
+    static func parseTime(_ text: String) -> Int? {
+        let components = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ":", omittingEmptySubsequences: false)
+        guard components.count == 2,
+              components[0].count == 2, components[1].count == 2,
+              components.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
+              let hour = Int(components[0]), let minute = Int(components[1]),
+              (0..<24).contains(hour), (0..<60).contains(minute) else { return nil }
+        return hour * 60 + minute
+    }
+
     static func formattedTimeList(_ triggerMinutes: [Int]) -> String {
         (normalizedTriggerMinutes(triggerMinutes) ?? defaultTriggerMinutes)
-            .map { String(format: "%02d:%02d", $0 / 60, $0 % 60) }
+            .map(formattedTime)
             .joined(separator: ", ")
+    }
+
+    static func formattedTime(_ minute: Int) -> String {
+        String(format: "%02d:%02d", minute / 60, minute % 60)
     }
 
     static func latestWindow(
@@ -191,15 +255,7 @@ enum AutoRefreshSchedule {
         triggerMinutes: [Int] = defaultTriggerMinutes,
         calendar: Calendar = .current
     ) -> AutoRefreshScheduleWindow {
-        let times = normalizedTriggerMinutes(triggerMinutes) ?? defaultTriggerMinutes
-        let today = calendar.startOfDay(for: date)
-        let yesterday = calendar.date(byAdding: .day, value: -1, to: today)!
-        let candidates = [yesterday, today].flatMap { day in
-            times.compactMap { minuteOfDay in
-                calendar.date(bySettingHour: minuteOfDay / 60, minute: minuteOfDay % 60, second: 0, of: day)
-            }
-        }
-        return AutoRefreshScheduleWindow(date: candidates.filter { $0 <= date }.max()!)
+        latestWindow(onOrBefore: date, using: AutoRefreshState(triggerMinutes: triggerMinutes), calendar: calendar)!
     }
 
     static func nextWindow(
@@ -207,16 +263,110 @@ enum AutoRefreshSchedule {
         triggerMinutes: [Int] = defaultTriggerMinutes,
         calendar: Calendar = .current
     ) -> AutoRefreshScheduleWindow {
-        let times = normalizedTriggerMinutes(triggerMinutes) ?? defaultTriggerMinutes
+        nextWindow(after: date, using: AutoRefreshState(triggerMinutes: triggerMinutes), calendar: calendar)!
+    }
+
+    static func latestWindow(
+        onOrBefore date: Date, using state: AutoRefreshState, calendar: Calendar
+    ) -> AutoRefreshScheduleWindow? {
         let today = calendar.startOfDay(for: date)
-        for minuteOfDay in times {
-            let candidate = calendar.date(bySettingHour: minuteOfDay / 60, minute: minuteOfDay % 60, second: 0, of: today)!
-            if candidate > date { return AutoRefreshScheduleWindow(date: candidate) }
+        let days = [calendar.date(byAdding: .day, value: -1, to: today), today].compactMap { $0 }
+        guard let latest = days.flatMap({ windows(on: $0, using: state, calendar: calendar) })
+            .filter({ $0 <= date }).max(),
+              state.compensationNotBefore.map({ latest >= $0 }) ?? true,
+              allowsRequest(at: latest, using: state, calendar: calendar) else { return nil }
+        return AutoRefreshScheduleWindow(date: latest)
+    }
+
+    static func nextWindow(
+        after date: Date, using state: AutoRefreshState, calendar: Calendar
+    ) -> AutoRefreshScheduleWindow? {
+        let firstDay = calendar.startOfDay(for: max(date, state.pausedUntil ?? date, state.compensationNotBefore ?? date))
+        // The pattern repeats weekly. Search the following week as well to cover
+        // a candidate that moved into quiet hours on a daylight-saving day.
+        for offset in 0...14 {
+            guard let day = calendar.date(byAdding: .day, value: offset, to: firstDay) else { break }
+            if let next = windows(on: day, using: state, calendar: calendar).first(where: { candidate in
+                candidate > date && (state.compensationNotBefore.map { candidate >= $0 } ?? true)
+                    && allowsRequest(at: candidate, using: state, calendar: calendar)
+            }) {
+                return AutoRefreshScheduleWindow(date: next)
+            }
         }
-        let tomorrow = calendar.date(byAdding: .day, value: 1, to: today)!
-        return AutoRefreshScheduleWindow(
-            date: calendar.date(bySettingHour: times[0] / 60, minute: times[0] % 60, second: 0, of: tomorrow)!
-        )
+        return nil
+    }
+
+    static func allowsRequest(at date: Date, using state: AutoRefreshState, calendar: Calendar) -> Bool {
+        (state.pausedUntil.map { date >= $0 } ?? true)
+            && !isDisabledRestDay(date, using: state, calendar: calendar)
+            && state.quietHours?.contains(minuteOfDay(date, calendar: calendar)) != true
+    }
+
+    static func firstAllowedTime(
+        onOrAfter date: Date, using state: AutoRefreshState, calendar: Calendar
+    ) -> Date? {
+        var candidate = max(date, state.pausedUntil ?? date)
+        while !allowsRequest(at: candidate, using: state, calendar: calendar) {
+            let day = calendar.startOfDay(for: candidate)
+            let minute = minuteOfDay(candidate, calendar: calendar)
+            if !isDisabledRestDay(day, using: state, calendar: calendar),
+               let quiet = state.quietHours {
+                let crossesMidnight = quiet.startMinute > quiet.endMinute && minute >= quiet.startMinute
+                let endDay = crossesMidnight ? calendar.date(byAdding: .day, value: 1, to: day) : day
+                if let endDay, let end = time(quiet.endMinute, on: endDay, calendar: calendar),
+                   end > candidate {
+                    candidate = end
+                    continue
+                }
+                if let endDay, let end = time(quiet.endMinute, on: endDay, calendar: calendar, repeatedTimePolicy: .last),
+                   end > candidate {
+                    candidate = end
+                    continue
+                }
+            }
+            guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: day),
+                  tomorrow > candidate else { return nil }
+            candidate = calendar.startOfDay(for: tomorrow)
+        }
+        return candidate
+    }
+
+    private static func windows(on day: Date, using state: AutoRefreshState, calendar: Calendar) -> [Date] {
+        let minutes: [Int]
+        if isRestDay(day, calendar: calendar) {
+            switch state.restDayMode {
+            case .sameAsWorkdays: minutes = state.triggerMinutes
+            case .custom: minutes = state.restDayTriggerMinutes
+            case .disabled: return []
+            }
+        } else {
+            minutes = state.triggerMinutes
+        }
+        return minutes.compactMap { time($0, on: day, calendar: calendar) }.sorted()
+    }
+
+    private static func isRestDay(_ date: Date, calendar: Calendar) -> Bool {
+        let weekday = calendar.component(.weekday, from: date)
+        return weekday == 1 || weekday == 7
+    }
+
+    private static func isDisabledRestDay(_ date: Date, using state: AutoRefreshState, calendar: Calendar) -> Bool {
+        state.restDayMode == .disabled && isRestDay(date, calendar: calendar)
+    }
+
+    private static func minuteOfDay(_ date: Date, calendar: Calendar) -> Int {
+        calendar.component(.hour, from: date) * 60 + calendar.component(.minute, from: date)
+    }
+
+    private static func time(
+        _ minute: Int, on day: Date, calendar: Calendar,
+        repeatedTimePolicy: Calendar.RepeatedTimePolicy = .first
+    ) -> Date? {
+        guard let date = calendar.date(
+            bySettingHour: minute / 60, minute: minute % 60, second: 0, of: day,
+            repeatedTimePolicy: repeatedTimePolicy
+        ), calendar.isDate(date, inSameDayAs: day) else { return nil }
+        return date
     }
 }
 
@@ -281,13 +431,15 @@ final class AutoRefreshScheduler: ObservableObject {
     private let calendar: Calendar
     private let armsTimers: Bool
     private var scheduledTimer: DispatchSourceTimer?
-    private var quotaResetRetryTimer: DispatchSourceTimer?
+    private var scheduledTimerID: UUID?
     private var wakeObserver: NSObjectProtocol?
     private var clockChangeObserver: NSObjectProtocol?
+    private var timeZoneObserver: NSObjectProtocol?
     private var isStarted = false
     private var isStopped = false
     private var isTriggering = false
     private var modeSnapshot: CodexUsageSnapshot?
+    private var accountChangedAt: Date?
     private var quotaBaseline: CodexUsageSnapshot?
     private var pendingRecoveryTime: Date?
     private var pendingRecoveryObservedAt: Date?
@@ -297,7 +449,7 @@ final class AutoRefreshScheduler: ObservableObject {
         stateStore: AutoRefreshStateStore = AutoRefreshStateStore(),
         trigger: any CodexRefreshTriggering = CodexCLIRefreshTrigger(),
         logger: any AutoRefreshLogging = SystemAutoRefreshLogger(),
-        calendar: Calendar = .current,
+        calendar: Calendar = .autoupdatingCurrent,
         armsTimers: Bool = true
     ) {
         self.stateStore = stateStore
@@ -310,9 +462,9 @@ final class AutoRefreshScheduler: ObservableObject {
 
     deinit {
         scheduledTimer?.cancel()
-        quotaResetRetryTimer?.cancel()
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         if let clockChangeObserver { NotificationCenter.default.removeObserver(clockChangeObserver) }
+        if let timeZoneObserver { NotificationCenter.default.removeObserver(timeZoneObserver) }
     }
 
     func start() {
@@ -321,7 +473,6 @@ final class AutoRefreshScheduler: ObservableObject {
         isStopped = false
         observeSystemEvents()
         guard state.autoRefreshEnabled, !isStopped else { return }
-        armQuotaResetRetryTimer()
         Task { await checkForMissedTrigger(at: .now, reason: .launchCompensation) }
     }
 
@@ -336,8 +487,7 @@ final class AutoRefreshScheduler: ObservableObject {
         pendingRecoveryObservedAt = nil
         scheduledTimer?.cancel()
         scheduledTimer = nil
-        quotaResetRetryTimer?.cancel()
-        quotaResetRetryTimer = nil
+        scheduledTimerID = nil
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
@@ -345,6 +495,10 @@ final class AutoRefreshScheduler: ObservableObject {
         if let clockChangeObserver {
             NotificationCenter.default.removeObserver(clockChangeObserver)
             self.clockChangeObserver = nil
+        }
+        if let timeZoneObserver {
+            NotificationCenter.default.removeObserver(timeZoneObserver)
+            self.timeZoneObserver = nil
         }
     }
 
@@ -358,41 +512,77 @@ final class AutoRefreshScheduler: ObservableObject {
         }
         mutateState {
             $0.autoRefreshEnabled = enabled
-            $0.nextTriggerTime = enabled && !$0.hasOnlyLongTermWindow
-                ? AutoRefreshSchedule.nextWindow(after: date, triggerMinutes: $0.triggerMinutes, calendar: calendar).date
-                : nil
             if !enabled { $0.pendingQuotaResetRetryTime = nil }
         }
-        if enabled {
-            armNextTimer(after: date)
-        } else {
-            scheduledTimer?.cancel()
-            scheduledTimer = nil
-            quotaResetRetryTimer?.cancel()
-            quotaResetRetryTimer = nil
-        }
+        armNextTimer(after: date)
     }
 
     @discardableResult
     func setTriggerMinutes(_ triggerMinutes: [Int], at date: Date = .now) -> Bool {
-        guard let normalized = AutoRefreshSchedule.normalizedTriggerMinutes(triggerMinutes) else { return false }
-        mutateState { $0.triggerMinutes = normalized }
-        if state.autoRefreshEnabled {
-            armNextTimer(after: date)
-            armQuotaResetRetryTimer()
+        setSchedule(triggerMinutes: triggerMinutes, restDayMode: state.restDayMode,
+                    restDayTriggerMinutes: state.restDayTriggerMinutes, quietHours: state.quietHours, at: date)
+    }
+
+    @discardableResult
+    func setSchedule(
+        triggerMinutes: [Int],
+        restDayMode: AutoRefreshRestDayMode,
+        restDayTriggerMinutes: [Int],
+        quietHours: AutoRefreshQuietHours?,
+        at date: Date = .now
+    ) -> Bool {
+        let restDays = AutoRefreshSchedule.normalizedTriggerMinutes(restDayTriggerMinutes)
+        guard let workdays = AutoRefreshSchedule.normalizedTriggerMinutes(triggerMinutes),
+              restDayMode != .custom || restDays != nil else { return false }
+        mutateState {
+            if $0.quietHours != quietHours || $0.restDayMode != restDayMode {
+                $0.compensationNotBefore = date
+            }
+            $0.triggerMinutes = workdays
+            $0.restDayMode = restDayMode
+            if let restDays { $0.restDayTriggerMinutes = restDays }
+            $0.quietHours = quietHours
         }
+        armNextTimer(after: date)
         return true
+    }
+
+    func setPausedUntil(_ end: Date?, at date: Date = .now) {
+        let pauseEnd = end.flatMap { $0 > date ? $0 : nil }
+        guard pauseEnd != state.pausedUntil else { return }
+        mutateState {
+            if pauseEnd == nil, $0.pausedUntil.map({ $0 > date }) == true {
+                $0.compensationNotBefore = date
+            } else if let previousEnd = $0.pausedUntil, pauseEnd == nil {
+                $0.compensationNotBefore = max($0.compensationNotBefore ?? previousEnd, previousEnd)
+            }
+            $0.pausedUntil = pauseEnd
+        }
+        armNextTimer(after: date)
+    }
+
+    func nextQuotaResetRetryTime(at date: Date = .now) -> Date? {
+        guard state.autoRefreshEnabled, accountChangedAt == nil, !isStopped,
+              let reset = state.pendingQuotaResetRetryTime else { return nil }
+        return AutoRefreshSchedule.firstAllowedTime(onOrAfter: max(reset, date), using: state, calendar: calendar)
+    }
+
+    func accountChanged(at date: Date = .now) {
+        accountChangedAt = date
+        modeSnapshot = nil
+        resetAccountBaseline(to: nil, at: date)
     }
 
     /// Called on launch and wake. Only the newest schedule window can be compensated.
     func checkForMissedTrigger(at date: Date = .now, reason: AutoRefreshTriggerReason) async {
         logger.record(checkTime: date, reason: nil, result: nil, error: nil)
-        guard state.autoRefreshEnabled, !state.hasOnlyLongTermWindow, !isStopped else { return }
-
-        let window = AutoRefreshSchedule.latestWindow(onOrBefore: date, triggerMinutes: state.triggerMinutes, calendar: calendar)
-        guard state.lastHandledWindowID != window.id else {
+        if nextQuotaResetRetryTime(at: date) == date {
+            await handleQuotaResetRetryTimer(now: date)
+            return
+        }
+        guard allowsRequest(at: date), !state.hasOnlyLongTermWindow,
+              let window = latestWindow(onOrBefore: date), state.lastHandledWindowID != window.id else {
             armNextTimer(after: date)
-            armQuotaResetRetryTimer()
             return
         }
 
@@ -401,11 +591,13 @@ final class AutoRefreshScheduler: ObservableObject {
 
     /// The timer supplies the intended date so a delayed fire after sleep is classified correctly.
     func handleScheduledTimer(for scheduledDate: Date, now: Date = .now) async {
-        guard state.autoRefreshEnabled, !state.hasOnlyLongTermWindow, !isStopped else { return }
-        let latestWindow = AutoRefreshSchedule.latestWindow(onOrBefore: now, triggerMinutes: state.triggerMinutes, calendar: calendar)
-        guard state.lastHandledWindowID != latestWindow.id else {
+        if nextQuotaResetRetryTime(at: now) == now {
+            await handleQuotaResetRetryTimer(now: now)
+            return
+        }
+        guard now >= scheduledDate, allowsRequest(at: now), !state.hasOnlyLongTermWindow,
+              let latestWindow = latestWindow(onOrBefore: now), state.lastHandledWindowID != latestWindow.id else {
             armNextTimer(after: now)
-            armQuotaResetRetryTimer()
             return
         }
 
@@ -437,16 +629,27 @@ final class AutoRefreshScheduler: ObservableObject {
                 await self?.checkForMissedTrigger(at: .now, reason: .clockChangeCompensation)
             }
         }
+        timeZoneObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemTimeZoneDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                await self?.checkForMissedTrigger(at: .now, reason: .clockChangeCompensation)
+            }
+        }
     }
 
     /// Accept only newly read, successful quota snapshots from the data source.
     func receiveQuotaSnapshot(_ snapshot: CodexUsageSnapshot, now: Date = .now) async {
         guard !isStopped, now.timeIntervalSince(snapshot.updatedAt) >= 0,
-              now.timeIntervalSince(snapshot.updatedAt) <= 180 else { return }
+              now.timeIntervalSince(snapshot.updatedAt) <= 180,
+              accountChangedAt.map({ snapshot.updatedAt >= $0 }) ?? true else { return }
         guard modeSnapshot.map({ snapshot.updatedAt >= $0.updatedAt }) ?? true else { return }
         modeSnapshot = snapshot
-        if state.hasOnlyLongTermWindow != snapshot.hasOnlyLongTermWindow
+        if accountChangedAt != nil || state.hasOnlyLongTermWindow != snapshot.hasOnlyLongTermWindow
             || state.longTermWindowDurationMinutes != snapshot.shortTerm.windowDurationMinutes {
+            accountChangedAt = nil
             mutateState {
                 $0.hasOnlyLongTermWindow = snapshot.hasOnlyLongTermWindow
                 $0.longTermWindowDurationMinutes = snapshot.shortTerm.windowDurationMinutes
@@ -462,17 +665,7 @@ final class AutoRefreshScheduler: ObservableObject {
         guard snapshot.updatedAt > previous.updatedAt else { return }
         guard previous.sourceDescription == snapshot.sourceDescription,
               previous.accountID == snapshot.accountID else {
-            quotaBaseline = snapshot
-            pendingRecoveryTime = nil
-            pendingRecoveryObservedAt = nil
-            markInterruptedRequest()
-            lifecycleGeneration += 1
-            mutateState {
-                $0.lastSuccessfulTriggerTime = nil
-                $0.pendingQuotaResetRetryTime = nil
-            }
-            armNextTimer(after: now)
-            armQuotaResetRetryTimer()
+            resetAccountBaseline(to: snapshot, at: now)
             return
         }
         quotaBaseline = snapshot
@@ -508,34 +701,49 @@ final class AutoRefreshScheduler: ObservableObject {
             }
         }
         if pendingRecoveryTime != nil { pendingRecoveryObservedAt = now }
-        await drainPendingRecovery()
+        await drainPendingRecovery(at: now)
     }
 
-    private func drainPendingRecovery() async {
-        guard state.autoRefreshEnabled, !isStopped, !isTriggering, let time = pendingRecoveryTime,
+    private func resetAccountBaseline(to snapshot: CodexUsageSnapshot?, at date: Date) {
+        quotaBaseline = snapshot
+        pendingRecoveryTime = nil
+        pendingRecoveryObservedAt = nil
+        markInterruptedRequest()
+        lifecycleGeneration += 1
+        mutateState {
+            $0.lastSuccessfulTriggerTime = nil
+            $0.pendingQuotaResetRetryTime = nil
+        }
+        armNextTimer(after: date)
+    }
+
+    private func drainPendingRecovery(at date: Date) async {
+        guard !isTriggering, let time = pendingRecoveryTime,
               let baseline = quotaBaseline, baseline.ordinaryUsageAllowed != false,
               baseline.shortTerm.clampedPercent > 0,
               baseline.longTerm.map({ $0.clampedPercent > 0 }) ?? true else { return }
+        let requestTime = max(date, time, pendingRecoveryObservedAt ?? baseline.updatedAt)
+        guard allowsRequest(at: requestTime), requestTime.timeIntervalSince(baseline.updatedAt) <= 180 else { return }
         pendingRecoveryTime = nil
-        let requestTime = max(time, pendingRecoveryObservedAt ?? baseline.updatedAt)
         pendingRecoveryObservedAt = nil
-        let window = AutoRefreshSchedule.latestWindow(onOrBefore: requestTime, triggerMinutes: state.triggerMinutes, calendar: calendar)
-        await trigger(window: window, reason: .quotaRecovery, isCompensation: false, checkTime: requestTime)
+        await trigger(window: latestWindow(onOrBefore: requestTime), reason: .quotaRecovery,
+                      isCompensation: false, checkTime: requestTime)
     }
 
     private func trigger(
-        window: AutoRefreshScheduleWindow,
+        window: AutoRefreshScheduleWindow?,
         reason: AutoRefreshTriggerReason,
         isCompensation: Bool,
         checkTime: Date
     ) async {
-        guard state.autoRefreshEnabled, !isStopped, !isTriggering else { return }
+        guard allowsRequest(at: checkTime), !isTriggering else { return }
         isTriggering = true
         let generation = lifecycleGeneration
-        quotaResetRetryTimer?.cancel()
-        quotaResetRetryTimer = nil
+        scheduledTimer?.cancel()
+        scheduledTimer = nil
+        scheduledTimerID = nil
         mutateState {
-            $0.lastHandledWindowID = window.id
+            if let window { $0.lastHandledWindowID = window.id }
             $0.pendingQuotaResetRetryTime = nil
             $0.lastTriggerTime = checkTime
             $0.lastTriggerResult = .inProgress
@@ -567,23 +775,19 @@ final class AutoRefreshScheduler: ObservableObject {
             }
         }
         isTriggering = false
-        if generation == lifecycleGeneration, state.autoRefreshEnabled, !isStopped {
-            armNextTimer(after: checkTime)
-            armQuotaResetRetryTimer()
-        }
-        if state.autoRefreshEnabled, !isStopped { await drainPendingRecovery() }
+        let completionTime = armsTimers ? Date.now : checkTime
+        armNextTimer(after: completionTime)
+        await drainPendingRecovery(at: completionTime)
     }
 
     /// Invoked by the one-off timer created from Codex's "try again at …" response.
     func handleQuotaResetRetryTimer(now: Date = .now) async {
-        guard state.autoRefreshEnabled, !isStopped,
-              let retryTime = state.pendingQuotaResetRetryTime else { return }
-        guard retryTime <= now else {
-            armQuotaResetRetryTimer()
+        guard nextQuotaResetRetryTime(at: now) == now else {
+            armNextTimer(after: now)
             return
         }
-        let window = AutoRefreshSchedule.latestWindow(onOrBefore: now, triggerMinutes: state.triggerMinutes, calendar: calendar)
-        await trigger(window: window, reason: .quotaResetRetry, isCompensation: false, checkTime: now)
+        await trigger(window: latestWindow(onOrBefore: now), reason: .quotaResetRetry,
+                      isCompensation: false, checkTime: now)
     }
 
     private func scheduleQuotaResetRetry(after error: Error, currentTime: Date) {
@@ -594,48 +798,46 @@ final class AutoRefreshScheduler: ObservableObject {
         // reset to propagate if the request itself lands within that minute.
         let retryTime = max(resetAt, currentTime.addingTimeInterval(5))
         mutateState { $0.pendingQuotaResetRetryTime = retryTime }
-        armQuotaResetRetryTimer()
     }
 
     private func armNextTimer(after date: Date) {
-        guard state.autoRefreshEnabled, !isStopped else { return }
         scheduledTimer?.cancel()
         scheduledTimer = nil
-        guard !state.hasOnlyLongTermWindow else {
-            mutateState { $0.nextTriggerTime = $0.pendingQuotaResetRetryTime }
-            return
+        scheduledTimerID = nil
+        let scheduled = state.autoRefreshEnabled && !isStopped && accountChangedAt == nil && !state.hasOnlyLongTermWindow
+            ? AutoRefreshSchedule.nextWindow(after: date, using: state, calendar: calendar)?.date : nil
+        let retry = nextQuotaResetRetryTime(at: date)
+        let next = [scheduled, retry].compactMap { $0 }.min()
+        if state.nextTriggerTime != next {
+            mutateState { $0.nextTriggerTime = next }
         }
-        let next = AutoRefreshSchedule.nextWindow(after: date, triggerMinutes: state.triggerMinutes, calendar: calendar)
-        let nextVisibleTrigger = state.pendingQuotaResetRetryTime.map { min($0, next.date) } ?? next.date
-        mutateState { $0.nextTriggerTime = nextVisibleTrigger }
-        guard armsTimers, state.autoRefreshEnabled, !isStopped else { return }
+        guard armsTimers, !isTriggering, let next else { return }
 
-        scheduledTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        let delay = max(0, next.date.timeIntervalSinceNow)
-        timer.schedule(deadline: .now() + delay, leeway: .seconds(1))
+        let timerID = UUID()
+        scheduledTimerID = timerID
+        timer.schedule(wallDeadline: .now() + max(0, next.timeIntervalSinceNow), leeway: .seconds(1))
         timer.setEventHandler { [weak self] in
             Task { @MainActor in
-                await self?.handleScheduledTimer(for: next.date)
+                guard let self, self.scheduledTimerID == timerID else { return }
+                if retry == next {
+                    await self.handleQuotaResetRetryTimer()
+                } else {
+                    await self.handleScheduledTimer(for: next)
+                }
             }
         }
         scheduledTimer = timer
         timer.resume()
     }
 
-    private func armQuotaResetRetryTimer() {
-        quotaResetRetryTimer?.cancel()
-        quotaResetRetryTimer = nil
-        guard armsTimers, state.autoRefreshEnabled, !isStopped,
-              let retryTime = state.pendingQuotaResetRetryTime else { return }
+    private func allowsRequest(at date: Date) -> Bool {
+        state.autoRefreshEnabled && !isStopped && accountChangedAt == nil
+            && AutoRefreshSchedule.allowsRequest(at: date, using: state, calendar: calendar)
+    }
 
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + max(0, retryTime.timeIntervalSinceNow), leeway: .seconds(1))
-        timer.setEventHandler { [weak self] in
-            Task { @MainActor in await self?.handleQuotaResetRetryTimer() }
-        }
-        quotaResetRetryTimer = timer
-        timer.resume()
+    private func latestWindow(onOrBefore date: Date) -> AutoRefreshScheduleWindow? {
+        AutoRefreshSchedule.latestWindow(onOrBefore: date, using: state, calendar: calendar)
     }
 
     private func markInterruptedRequest() {

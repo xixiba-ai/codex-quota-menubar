@@ -2,7 +2,7 @@ import SwiftUI
 
 struct QuotaSettingsActions {
     var refresh: () -> Void
-    var editSchedule: () -> Void
+    var showInsights: () -> Void
     var showSessions: () -> Void
     var showHelp: () -> Void
     var showAbout: () -> Void
@@ -70,6 +70,10 @@ struct QuotaSettingsView: View {
                     TimelineView(.periodic(from: .now, by: 30)) { context in general(now: context.date) }
                 }
                     .tabItem { Label(L10n.tr("通用"), systemImage: "gearshape") }
+                page {
+                    Button(L10n.tr("用量与重置记录"), action:actions.showInsights)
+                    UsageInsightsSettingsView(store:store.usageInsights).disabled(offlinePreview)
+                }.tabItem { Label(L10n.tr("用量与预算"),systemImage:"chart.bar") }
                 page { automation }
                     .tabItem { Label(L10n.tr("自动使用与通知"), systemImage: "clock.arrow.circlepath") }
                 page { tools }
@@ -195,8 +199,8 @@ struct QuotaSettingsView: View {
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 let evaluation = QuotaReminderPolicy.evaluate(snapshot: store.snapshot, now: now,
                     week: reminder.configuration, credit: creditReminder.configuration)
-                Label(evaluation.sourceText, systemImage: "circle.fill")
-                    .font(.callout).foregroundStyle(Color(nsColor: evaluation.statusBarColor ?? .labelColor))
+                Label(codexReset.saved.pendingGlobalReset?.label ?? evaluation.sourceText, systemImage: "circle.fill")
+                    .font(.callout).foregroundStyle(Color(nsColor: codexReset.saved.pendingGlobalReset == nil ? evaluation.statusBarColor ?? .labelColor : .systemTeal))
             }
             card(L10n.tr("额度数据"), icon: "gauge.with.dots.needle.50percent") {
                 HStack {
@@ -245,11 +249,7 @@ struct QuotaSettingsView: View {
                 Text(L10n.tr("按计划或检测到重置后的额度恢复时发起最小 Codex 请求，可能消耗少量额度。"))
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Text(L10n.tr("5 小时／短周期模式的计划")).font(.callout.weight(.medium))
-                HStack {
-                    Text(L10n.tr("触发时间：\(AutoRefreshSchedule.formattedTimeList(scheduler.state.triggerMinutes))"))
-                    Spacer()
-                    Button(L10n.tr("修改触发时间…"), action: actions.editSchedule).disabled(offlinePreview)
-                }.font(.callout)
+                AutoRefreshScheduleControls(scheduler:scheduler,disabled:offlinePreview)
                 if scheduler.state.hasOnlyLongTermWindow {
                     Text(L10n.tr("当前仅长期／周额度：此计划暂不执行。设置会保留，恢复短周期额度后生效；重置后的自动使用仍由上方开关控制。"))
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -333,7 +333,7 @@ struct QuotaSettingsView: View {
                 Text(L10n.tr("失败原因：\((state.lastFailureKind ?? .unknown).localizedText)"))
             }
             if !state.hasOnlyLongTermWindow { Text(L10n.tr("下一次计划触发：\(formatDate(state.nextTriggerTime))")) }
-            if state.autoRefreshEnabled, let retry = state.pendingQuotaResetRetryTime {
+            if state.autoRefreshEnabled, let retry = scheduler.nextQuotaResetRetryTime() {
                 Text(L10n.tr("额度重置后重试：\(formatDate(retry))"))
             }
         }
@@ -351,6 +351,9 @@ struct QuotaSettingsView: View {
                     .font(.callout).foregroundStyle(.secondary)
                 Button(L10n.tr("定位 Codex 会话…"), action: actions.showSessions).disabled(offlinePreview)
             }
+            card(L10n.tr("性能诊断"), icon: "speedometer") {
+                ProcessSampleView()
+            }
             card(L10n.tr("帮助与版本"), icon: "questionmark.circle") {
                 HStack {
                     Button(L10n.tr("新手引导与帮助…"), action: actions.showHelp)
@@ -365,6 +368,35 @@ struct QuotaSettingsView: View {
                     Button(L10n.tr("退出 Codex Quota"), action: actions.quit)
                 }
             }
+        }
+    }
+}
+
+private struct ProcessSampleView: View {
+    @State private var sampling = false
+    @State private var result = ""
+
+    private func sample() -> (time: Double, cpu: Double, peak: Double) {
+        var usage = rusage()
+        getrusage(RUSAGE_SELF, &usage)
+        let seconds = Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
+        let micros = Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec)
+        return (ProcessInfo.processInfo.systemUptime, seconds + micros / 1e6, Double(usage.ru_maxrss) / 1048576)
+    }
+
+    var body: some View {
+        HStack {
+            Button(L10n.tr("采样一秒")) { sampling = true }.disabled(sampling)
+            Text(result).monospacedDigit().foregroundStyle(.secondary)
+        }
+        .task(id: sampling) {
+            guard sampling else { return }
+            defer { sampling = false }
+            let start = sample()
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            let end = sample()
+            let cpu = 100 * (end.cpu - start.cpu) / max(0.001, end.time - start.time)
+            result = String(format: "CPU %.1f%% · %@ %.1f MiB", cpu, L10n.tr("峰值常驻内存"), end.peak)
         }
     }
 }

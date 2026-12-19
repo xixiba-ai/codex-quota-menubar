@@ -5,14 +5,16 @@ struct QuotaHelpView: View {
     @ObservedObject var store: QuotaStore
     let openSessions: () -> Void
     let dismiss: () -> Void
+    let openTibo: () -> Void
     @State private var section: HelpSection = .gettingStarted
 
     init(store: QuotaStore, languageStore: AppLanguageStore = .shared,
-         openSessions: @escaping () -> Void, dismiss: @escaping () -> Void) {
+         openSessions: @escaping () -> Void, dismiss: @escaping () -> Void, openTibo: @escaping () -> Void = {}) {
         self.store = store
         self.language = languageStore
         self.openSessions = openSessions
         self.dismiss = dismiss
+        self.openTibo = openTibo
     }
 
     private enum HelpSection: CaseIterable {
@@ -85,7 +87,7 @@ struct QuotaHelpView: View {
                     Button(L10n.tr("开始使用"), action: dismiss)
                         .keyboardShortcut(.defaultAction)
                 }
-                Text(L10n.tr("随时从“设置 → 工具与帮助”重新打开帮助。"))
+                Text(L10n.tr("随时从菜单栏的“新手引导与帮助…”回来。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -105,19 +107,19 @@ struct QuotaHelpView: View {
             helpCard("2", title: L10n.tr("在屏幕顶部找到 Quota")) {
                 Text(L10n.tr("Quota 常驻 macOS 菜单栏，没有 Dock 图标。关闭这个帮助窗口后，它仍会继续显示额度。"))
                 HStack(spacing: 12) {
-                    Text("55% " + TimeFormatter.resetDate(.now.addingTimeInterval(86400)))
+                    Text("65% 02:30 · 55%")
                         .font(.system(.body, design: .monospaced).weight(.medium))
                         .padding(10)
                         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-                    Text(L10n.tr("示例：长期额度剩余 55%，在显示的日期重置。"))
+                    Text(L10n.tr("示例：短周期剩余 65%，\n2 小时 30 分后重置；长期剩余 55%。"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Text(L10n.tr("菜单栏显示长期额度剩余比例与重置日期；点击可查看短周期等明细。若只有短周期额度，则显示其剩余比例和倒计时。"))
+                Text(L10n.tr("点击菜单栏数字，可查看完整重置时间。若套餐只提供长期额度，会显示剩余比例和重置日期。"))
             }
             helpCard("3", title: L10n.tr("先用默认设置就够了")) {
-                Text(L10n.tr("额度每 60 秒自动读取一次，也会接收本机 CLI 的额度变动。需要最新数据时，打开“设置 → 通用 → 立即刷新”。"))
-                Text(L10n.tr("“自动刷新额度”默认关闭，可在“设置 → 自动使用与通知”按需开启。长期重置颜色提醒默认开启，可在“通用”调整。"))
+                Text(L10n.tr("额度每 60 秒自动读取一次，也会接收本机 CLI 的额度变动。需要最新数据时，点击菜单中的“立即刷新”。"))
+                Text(L10n.tr("“自动刷新额度”默认关闭，可在了解功能后按需开启。"))
                     .foregroundStyle(.secondary)
             }
         }
@@ -160,17 +162,18 @@ struct QuotaHelpView: View {
                 Text(L10n.tr("开启“自动刷新额度”后，会在设定时间，以及检测到主动或官方重置后的额度恢复时，发起一次最小 Codex 请求，可能消耗少量额度。"))
                 Text(L10n.tr("重置后随本机额度推送或下一次 60 秒读取检测恢复；重复读取不会重复使用。首次读取和切换账号只建立基线。"))
                     .foregroundStyle(.secondary)
-                Text(L10n.tr("默认时间：\(AutoRefreshSchedule.formattedTimeList(AutoRefreshSchedule.defaultTriggerMinutes))（本机时间）。在“设置 → 自动使用与通知 → 修改触发时间…”中调整；应用需保持运行，休眠后会补偿最近一个错过的时间点。"))
+                Text(L10n.tr("默认时间：\(AutoRefreshSchedule.formattedTimeList(AutoRefreshSchedule.defaultTriggerMinutes))（本机时间）。在“编辑自动使用计划…”中设置工作日、周末及静默时段。"))
                     .foregroundStyle(.secondary)
             }
-            helpCard("bell", title: L10n.tr("Codex Reset 动态通知")) {
-                Text(L10n.tr("在“设置 → 自动使用与通知”开启 Codex Reset 动态通知，读取 codex-reset.com 的公开时间线，无需 X 登录。首次成功读取仅建立基线，不通知历史事件。"))
-                Text(L10n.tr("这是第三方报告；全局重置与重置券动态分开显示，不代表你的账号已到账，也不会修改长期额度重置时间或自动使用规则。关闭后不请求数据，失败保留缓存并显示上次成功时间。"))
+            helpCard("bell", title: L10n.tr("Tibo 动态通知（实验性）")) {
+                Button(L10n.tr("打开 Tibo 动态通知"), action: openTibo)
+                Text(L10n.tr("在菜单打开 Tibo 登录窗口，由你自行登录官方 X，再开启页面监测通知。未登录或未允许通知时不会激活；可随时停止，退出会清除本应用的 X 登录数据。"))
+                Text(L10n.tr("只读取可见的 @thsottiaux 原文，约每 60 分钟检查；首次不通知历史帖子。休眠、断网、登录失效或 X 网页变化可能漏报，无法保证实时。与本机额度恢复检测独立。"))
                     .foregroundStyle(.secondary)
             }
             helpCard("bubble.left.and.bubble.right", title: L10n.tr("定位与整理会话")) {
                 Text(L10n.tr("按标题、任务、项目目录或 Session ID 搜索本机保存的 CLI 和 VS Code 会话。选中后点击“在终端续接”，也可复制命令或打开项目目录。"))
-                Text(L10n.tr("默认只看最近 7 天，找旧会话时可取消筛选。删除会永久移除记录及派生会话；批量清理会跳过仍在运行的会话，并在执行前确认。"))
+                Text(L10n.tr("可收藏、标记、归档或批量整理会话。删除前会备份会话及派生记录，可从本机备份恢复。"))
                     .foregroundStyle(.secondary)
                 Button(L10n.tr("打开会话列表…"), action: openSessions)
             }
@@ -196,7 +199,7 @@ struct QuotaHelpView: View {
                 Text(L10n.tr("先关闭“最近 7 天”，选择“全部项目”并清空搜索条件，然后刷新会话列表。这里只显示本机可读取的 CLI 和 VS Code 会话，其他设备或未保存在本机的会话不会出现。"))
             }
             question(L10n.tr("关掉窗口后，怎么重新打开？")) {
-                Text(L10n.tr("点击菜单栏额度数字，可直接选择“定位 Codex 会话…”。打开“设置… → 工具与帮助”可重新打开帮助或退出 Quota。也可按 ⌘, 打开设置。首次启动时帮助会自动显示一次。"))
+                Text(L10n.tr("点击屏幕顶部菜单栏中的额度数字，选择“新手引导与帮助…”。首次启动时自动显示一次，以后可随时手动打开。退出 Quota 请使用菜单里的“退出”。"))
             }
         }
     }

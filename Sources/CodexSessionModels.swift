@@ -31,6 +31,7 @@ struct CodexSession: Identifiable, Hashable {
     let createdAt: Date
     let updatedAt: Date
     let status: Status
+    var isArchived = false
 
     var displayTitle: String {
         let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

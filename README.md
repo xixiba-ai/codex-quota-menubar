@@ -2,6 +2,12 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+## What’s new in 1.1.0
+
+- Review seven days of local usage, your daily budget and estimated depletion. Estimates require recent continuous samples. Alerts and daily update checks are optional.
+- Identified accounts use a device-specific keyed identifier. Anonymous analysis is opt-in and held in memory. The separate device activity log retains up to 300 events for up to 90 days. You can clear it.
+- Set weekday and weekend schedules, quiet hours and temporary pauses. The tools page can sample CPU and peak resident memory on demand.
+
 Configuration and secondary commands live in **Settings...** (Cmd+,). The menu shows quota and reset information, freshness, available Codex Reset reports, and a direct **Find Codex sessions…** command. In **General**, long-term / weekly reset reminders are on by default: red below 24 hours, orange from 24 to below 72 hours. Configure the switch and thresholds there. These colors use the account long-term quota deadline, independently of short-term windows and third-party reports. Passed deadlines remain "Awaiting a confirmed new cycle" until new quota data confirms a later reset. **Automation & Notifications** holds scheduled requests, execution diagnostics, and Codex Reset notifications; **Tools & Help** holds sessions, help, updates, and Quit.
 
 A native menu bar app for macOS 13+ that shows your remaining Codex quota and reset times. It has no Dock icon or persistent main window. Click its menu bar item for details.
@@ -55,7 +61,7 @@ The project uses XcodeGen for its project definition. If you have XcodeGen insta
 xcodebuild -project CodexQuotaMenuBar.xcodeproj -scheme CodexQuotaMenuBar -configuration Release build
 
 # Package committed source as a universal DMG (requires a clean working tree)
-./scripts/package-release.sh 1.0.1-preview.2 9
+./scripts/package-release.sh 1.1.0 10
 ```
 
 Packaging automatically uses full Xcode when available, otherwise `scripts/build-clt.py` builds arm64 and x86_64 with CLT. The CLT path generates the app icon directly from committed PNGs and copies named status PNGs; it never reuses an installed app or an asset catalog. It records the source commit, build method, and a resource SHA-256 manifest. Set `CODEX_QUOTA_BUILD_SYSTEM=clt` to force that path and `CODEX_QUOTA_CLT_SDK` to select a compatible SDK. The installed macOS 26.5 SDK is preferred because the CLT 27.x SwiftUI SDK needs macro plugins included only with full Xcode. `verify.sh` runs the full XCTest suite with Xcode, or the same-source reminder and Codex Reset CLI checks with CLT.
@@ -66,7 +72,7 @@ By default, the app connects to your locally authenticated Codex CLI through `co
 
 **Settings → Tools & Help → Find Codex sessions…** lists locally saved CLI and VS Code sessions. Search by title, initial task, project directory, or session ID, and filter by project or the last seven days. Select a session and choose **Resume in Terminal** to open macOS Terminal, enter the project folder, and run `codex resume` for that session. **Copy Resume Command** remains available as a fallback, and you can still open the project in Finder. Listing or selecting sessions does not resume, interrupt, or modify them; resuming starts only when you click the action.
 
-The session panel also supports **终止并删除会话** (Stop and delete session) and bulk deletion by last activity, defaulting to sessions older than seven days. **Deletion permanently removes the session and its derived sessions and cannot be undone.** Bulk cleanup skips active sessions and asks for confirmation with the affected count.
+Filter, star, tag, archive or restore sessions in the session browser. Deletion can include descendants. A local backup must succeed before deletion. Use **Backups** to restore. Backups contain private conversation data. Keep them out of shared folders and bug reports.
 
 The local app-server protocol is experimental. Codex CLI updates may require changes to this app. If your CLI is installed outside the default locations, configure its path:
 
@@ -107,9 +113,11 @@ Credit and weekly rows keep their independent colors. Only the status bar arbitr
 
 ## Codex Reset notifications
 
+With monitoring enabled, a new global reset announcement turns the menu bar text teal until you choose **Mark global reset as read**. This takes precedence over deadline colors and works without notification permission.
+
 **Settings → Automation & Notifications → Codex Reset notifications** reads the public `https://codex-reset.com/api/timeline` endpoint. Data: [codex-reset.com](https://codex-reset.com/timeline), a third-party source. No X sign-in, cookies, Codex credentials, or user quota data are sent. Requests run at most once per minute, respecting cache freshness and `Retry-After`. Disabled monitoring makes no requests. Existing notification permission is reused; a separate button requests permission only if it has not yet been decided.
 
-Only `group=reset` with `announcement_state=announced` is labeled a reported global reset. Available banked reset credits have a separate label. Teasers, probabilities, and missing confirmation states do not confirm resets. These reports do not prove a grant to your account and never change local quota deadlines or automatic-use rules.
+The timeline's announced global resets and explicit same-day PST or PDT schedules from trusted original posts can trigger alerts. The app labels a timed announcement as scheduled and its rollout as unverified. Available banked reset credits have a separate label. These third-party reports do not prove a grant to your account and never change local quota deadlines or automatic-use rules.
 
 The old monitor's enabled preference migrates once; old X caches and cursors do not. The first fresh, nonempty timeline establishes a silent baseline. Later confirmed events and confirmation transitions are deduplicated across launches; old backfills do not generate historical notification bursts. Delivery is best effort and failures are shown. Cached events retain their original dates and links; failed or stale reads retain the cache and expose the last success time. Stop cancels active reads. Safe source links open the timeline or known original X posts.
 
@@ -117,7 +125,7 @@ The old monitor's enabled preference migrates once; old X caches and cursors do 
 
 **Settings → Automation & Notifications → 自动刷新额度** toggles scheduled activity. The feature is off by default. For accounts with a short-term quota, its default schedule sends a minimal local Codex CLI request at **05:30, 10:30, 15:30, and 20:30**, using local time. This runs independently from the quota reader and does not change its 60-second refresh interval.
 
-Choose **修改触发时间…** (Edit Trigger Times) to enter one or more `HH:mm` 24-hour times, separated by English commas: `06:00, 12:30, 18:00`. Both languages use the same format; Chinese commas, enumeration commas, and empty entries are rejected. Existing saved schedules are preserved. Saving immediately reschedules the next trigger.
+Use the schedule controls in Settings to enter one or more `HH:mm` 24-hour times, separated by English commas: `06:00, 12:30, 18:00`. Both languages use the same format; Chinese commas, enumeration commas, and empty entries are rejected. Existing saved schedules are preserved. Saving immediately reschedules the next trigger.
 
 While enabled, the app also sends one minimal request when a successful quota read detects recovery after a manual or service reset. CLI notifications or the next 60-second read detect recovery. The first read, account changes, and small rolling-window changes do not trigger requests. All reported windows must be usable, and an explicit backend denial prevents use. Requests are deduplicated against scheduled requests or retries covering the same recovery; the result shows “Use after quota recovery”. Disabling the feature stops future recovery triggers. For accounts with only a weekly (or other single long-term) quota, Settings explains automatic use after reset. Daily time settings remain editable but inactive, with the saved times reused if short-term quota returns; the next daily trigger is hidden. Daily requests and launch/wake compensation are suspended; saved daily times are preserved and return when a short-term quota is detected. The toggle still controls automatic use. For these accounts, two successful reads crossing its reported reset time also trigger one request even if the remaining percentage is unchanged; quota must still be usable and the backend must not explicitly deny use.
 
@@ -133,7 +141,7 @@ Automatic installation requires a writable app in `/Applications` or `~/Applicat
 
 The source-built helper atomically exchanges complete bundles on the same volume and retains the previous bundle under the Applications folder in `.CodexQuota-update-<token>/`. If the new app exits or does not acknowledge startup, the helper requests a normal exit and rolls back only after that process stops. If it cannot stop, both complete bundles remain and a recovery alert shows their location. Startup acknowledgement confirms only the initial app launch, not continuing health. Backups and interrupted transaction records are retained for manual recovery; automatic cleanup or recovery across a machine shutdown is not yet provided.
 
-The preview release is [1.0.1-preview.2 (build 9)](https://github.com/xixiba-ai/codex-quota-menubar/releases/tag/v1.0.1-preview.2). Its updater applies to future compatible newer releases; the public 1.0.0 app has no startup-acknowledgement protocol and is available through manual download.
+The stable release is [1.1.0 (build 10)](https://github.com/xixiba-ai/codex-quota-menubar/releases/tag/v1.1.0). Its updater applies to future compatible newer releases; the public 1.0.0 app has no startup-acknowledgement protocol and is available through manual download.
 
 ## License
 

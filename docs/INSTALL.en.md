@@ -1,4 +1,4 @@
-# Install Codex Quota 1.0.1-preview.2
+# Install Codex Quota 1.1.0
 
 **English** | [简体中文](INSTALL.md)
 
@@ -19,7 +19,7 @@ The app supports English and Simplified Chinese, following the system language b
 
 ## macOS prompts on first launch
 
-Version 1.0.1-preview.2 **has no Apple Developer ID signature and has not been notarized by Apple**. Its ad-hoc signature provides local integrity checking, not developer identity verification. macOS may display a warning that the developer cannot be verified or that Apple cannot check the app for malicious software.
+Version 1.1.0 **has no Apple Developer ID signature and has not been notarized by Apple**. Its ad-hoc signature provides local integrity checking, not developer identity verification. macOS may display a warning that the developer cannot be verified or that Apple cannot check the app for malicious software.
 
 After confirming the download source and checking the file, if you decide to proceed, try opening the app once. Then open **System Settings → Privacy & Security**, find **Open Anyway** for this app, and follow the system prompts. Organization-managed Macs may not allow this exception.
 
@@ -42,7 +42,7 @@ Compare the result with the entry for the same DMG filename in `SHA256SUMS.txt`.
 - Quota is read through your locally authenticated Codex CLI. The CLI handles account authentication.
 - **自动刷新额度** (scheduled quota activity) is off by default. Scheduled activity sends real Codex requests and may use a small amount of quota.
 - The session browser displays local session titles, task previews, and project paths. Remove private details before sharing screenshots or feedback.
-- Session deletion is permanent. Read the confirmation prompt before proceeding.
+- Review affected sessions before deletion. Recovery backups contain private conversations and must stay private. Use Backups to restore.
 - Codex Reset notifications are optional and use a public third-party API without X sign-in. These reports do not confirm a grant to your account. The old monitoring switch migrates once; existing preferences remain local.
 - Long-term reset color reminders default to red below 24 hours and orange from 24 to below 72 hours; configure them in Settings → General.
 

@@ -90,6 +90,8 @@ final class CodexAppServerUsageDataSource: LiveUsageDataSource {
     private var isInitialized = false
     private var initializationContinuations: [CheckedContinuation<Void, Error>] = []
     private var rateLimitsContinuation: CheckedContinuation<CodexUsageSnapshot, Error>?
+    var accountChanged: (() -> Void)?
+    private var accountRevision = 0
     private var updateHandler: ((CodexUsageSnapshot) -> Void)?
     private var timeoutTask: Task<Void, Never>?
     private let executableOverride: URL?
@@ -233,10 +235,23 @@ final class CodexAppServerUsageDataSource: LiveUsageDataSource {
         if let id = message["id"] as? Int {
             handleResponse(id: id, message: message)
         } else if let method = message["method"] as? String,
-                  method == "account/rateLimits/updated" {
+                  method == "account/rateLimits/updated" || method == "account/updated" {
+            if method == "account/updated" {
+                accountRevision += 1
+                accountChanged?()
+                // Discard the in-flight response before reading the new account.
+                if let pending = rateLimitsContinuation {
+                    timeoutTask?.cancel()
+                    timeoutTask = nil
+                    rateLimitsRequestID = nil
+                    rateLimitsContinuation = nil
+                    pending.resume(throwing: AppServerError.requestRejected)
+                }
+            }
+            let revision = accountRevision
             Task { [weak self] in
-                guard let self, self.rateLimitsContinuation == nil,
-                      let snapshot = try? await self.readRateLimits() else { return }
+                guard let self, self.isInitialized, revision == self.accountRevision, self.rateLimitsContinuation == nil,
+                      let snapshot = try? await self.readRateLimits(), revision == self.accountRevision else { return }
                 self.updateHandler?(snapshot)
             }
         }

@@ -4,7 +4,7 @@ set -euo pipefail
 # Build only committed files in an isolated directory. Never reuse the local app or staging area.
 ROOT="${0:A:h:h}"
 VERSION="${1:?Usage: package-release.sh VERSION [BUILD_NUMBER]}"
-BUILD_NUMBER="${2:-9}"
+BUILD_NUMBER="${2:-10}"
 if ! [[ "$VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$' && "$BUILD_NUMBER" =~ '^[0-9]+$' ]]; then
   print -u2 'Invalid version or build number.'
   exit 1

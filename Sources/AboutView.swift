@@ -27,6 +27,11 @@ struct AboutView: View {
                     .disabled(updater.busy)
             }
 
+            Toggle(L10n.tr("每天自动检查 GitHub 更新"),isOn:$updater.automatic)
+            if let last = updater.lastSuccess {
+                Text(L10n.tr("上次成功：\(last.formatted(.dateTime.month().day().hour().minute().locale(L10n.locale)))"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             switch updater.state {
             case .idle: EmptyView()
             case .checking: ProgressView(L10n.tr("正在检查更新…"))
@@ -61,6 +66,11 @@ struct AboutView: View {
         if let release = updater.release {
             VStack(alignment: .leading, spacing: 8) {
                 Text(L10n.tr("发现新版本：\(release.tag)"))
+                if let notes = release.notes, !notes.isEmpty {
+                    DisclosureGroup(L10n.tr("更新日志")) {
+                        Text(verbatim:notes).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                    }
+                }
                 if release.updateAssets != nil {
                     Button(L10n.tr("更新并重启")) { updater.updateAndRestart() }
                         .disabled(updater.busy)

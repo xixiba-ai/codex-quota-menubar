@@ -8,6 +8,31 @@ final class AppUpdateCoordinator: ObservableObject {
     enum State: Equatable { case idle, checking, current, available, downloading(Double), verifying, preparingRestart, failed(String) }
     @Published private(set) var state: State = .idle
     @Published private(set) var release: AppRelease?
+    @Published var automatic = UserDefaults.standard.bool(forKey:"quota.automaticUpdates") {
+        didSet {
+            UserDefaults.standard.set(automatic,forKey:"quota.automaticUpdates")
+            if automatic { checkIfDue() }
+        }
+    }
+    @Published private(set) var lastSuccess = UserDefaults.standard.object(forKey:"quota.updateSuccess") as? Date
+    private var timer: Timer?
+
+    func start() {
+        guard timer == nil else { return }
+        let timer = Timer(timeInterval:3600,repeats:true) { [weak self] _ in
+            Task { @MainActor in self?.checkIfDue() }
+        }
+        timer.tolerance = 300
+        RunLoop.main.add(timer,forMode:.common)
+        self.timer = timer
+        checkIfDue()
+    }
+
+    private func checkIfDue() {
+        let elapsed = Date.now.timeIntervalSince1970 - UserDefaults.standard.double(forKey:"quota.lastUpdateAttempt")
+        if automatic && (elapsed >= 86400 || elapsed < 0) { check() }
+    }
+
     private var operation: Task<Void, Never>?
     private let checker: AppUpdateChecker
     private let currentTag: String
@@ -25,11 +50,14 @@ final class AppUpdateCoordinator: ObservableObject {
     func cancel() { guard canCancel else { return }; operation?.cancel() }
     func check() {
         guard !busy else { return }
+        UserDefaults.standard.set(Date.now.timeIntervalSince1970,forKey:"quota.lastUpdateAttempt")
         state = .checking
         operation = Task {
             do {
                 let result = try await checker.check(currentTag: currentTag)
                 try Task.checkCancellation()
+                lastSuccess = Date.now
+                UserDefaults.standard.set(lastSuccess,forKey:"quota.updateSuccess")
                 switch result {
                 case .upToDate: release = nil; state = .current
                 case .updateAvailable(let found): release = found; state = .available

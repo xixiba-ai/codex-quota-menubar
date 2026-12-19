@@ -14,45 +14,108 @@ struct CodexResetEvent: Codable, Equatable, Identifiable {
     let sourceURL: String?
     let bankedState: String?
     let resetKind: String?
+    let scheduledAt: Date?
 
-    enum Kind: String, Codable { case confirmedReset, availableCredit, creditUpdate, unconfirmed }
+    enum Kind: String, Codable { case confirmedReset, scheduledReset, availableCredit, creditUpdate, unconfirmed }
     var kind: Kind {
         if group == "reset", announcementState == "announced" { return .confirmedReset }
+        if scheduledAt != nil { return .scheduledReset }
         if group == "credits" {
             return bankedState == "available" && resetKind == "banked" ? .availableCredit : .creditUpdate
         }
         return .unconfirmed
     }
-    var isNotifiable: Bool { kind == .confirmedReset || kind == .availableCredit }
+    var isGlobalReset: Bool { kind == .confirmedReset || kind == .scheduledReset }
+    var isNotifiable: Bool { isGlobalReset || kind == .availableCredit }
     var safeURL: URL { Self.safeURL(sourceURL) }
     var displaySummary: String {
+        if kind == .scheduledReset, let scheduledAt {
+            let time = scheduledAt.formatted(.dateTime.month().day().hour().minute().timeZone().locale(L10n.locale))
+            return L10n.tr("公告所列时间：\(time)，尚未确认生效。")
+        }
         if L10n.language == .simplifiedChinese, let localizedSummary, !localizedSummary.isEmpty { return localizedSummary }
         return summary
     }
     var label: String {
         switch kind {
         case .confirmedReset: return L10n.tr("Codex Reset 报告：全局重置")
+        case .scheduledReset: return L10n.tr("Codex Reset 报告：已安排全局重置")
         case .availableCredit: return L10n.tr("Codex Reset 报告：重置券可用")
         case .creditUpdate: return L10n.tr("Codex Reset：重置券动态")
         case .unconfirmed: return L10n.tr("Codex Reset：未确认动态")
         }
     }
     static let timelineURL = URL(string: "https://codex-reset.com/timeline")!
+    static func trustedPostURL(_ components: URLComponents, host: String) -> URL? {
+        guard host == "x.com" || host == "twitter.com" else { return nil }
+        let path = components.path.split(separator: "/")
+        let authors = ["codex_reset", "thsottiaux", "openai", "openaidevs"]
+        guard path.count == 3, authors.contains(path[0].lowercased()), path[1] == "status",
+              !path[2].isEmpty, path[2].allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return components.url
+    }
+    static func trustedSourceComponents(_ raw: String?) -> URLComponents? {
+        guard let raw, let components = URLComponents(string: raw), components.scheme?.lowercased() == "https",
+              components.user == nil, components.password == nil, components.port == nil || components.port == 443,
+              components.host != nil else { return nil }
+        return components
+    }
     /// Only known HTTPS source locations may leave the app. Never open arbitrary payload URLs.
     static func safeURL(_ raw: String?) -> URL {
-        guard let raw, let c = URLComponents(string: raw), c.scheme?.lowercased() == "https",
-              c.user == nil, c.password == nil, c.port == nil || c.port == 443,
-              let host = c.host?.lowercased() else { return timelineURL }
+        guard let c = trustedSourceComponents(raw), let host = c.host?.lowercased() else { return timelineURL }
         if host == "codex-reset.com", c.path == "/" || c.path == "/timeline" || c.path.hasPrefix("/timeline/") {
             return c.url ?? timelineURL
         }
-        if host == "x.com" || host == "twitter.com" {
-            let path = c.path.split(separator: "/")
-            let authors = ["codex_reset", "thsottiaux", "openai", "openaidevs"]
-            if path.count == 3, authors.contains(path[0].lowercased()), path[1] == "status",
-               !path[2].isEmpty, path[2].allSatisfy({ $0.isASCII && $0.isNumber }) { return c.url ?? timelineURL }
+        return trustedPostURL(c, host: host) ?? timelineURL
+    }
+}
+
+private enum CodexResetSchedule {
+    // Accept an affirmative standalone sentence with a clock time and an explicit PST/PDT offset.
+    private static let english = try! NSRegularExpression(
+        pattern: #"(?im)(?:^|[.!]\s+)(?:the |a )?(?:global )?reset will (?:be at|land at|arrive at|come at) (\d{1,2})(?::([0-5]\d))?\s*(am|pm)\s+(P[SD]T)(?=\s*(?:[.!](?:\s|$)|$))"#
+    )
+    private static let chinese = try! NSRegularExpression(
+        pattern: #"(?:^|[。！]\s*)重置将在太平洋(?:标准|夏令)时间\s*[(（](P[SD]T)[)）]\s*(上午|早上|下午|晚上)\s*(\d{1,2})\s*点(?:\s*([0-5]?\d)\s*分)?\s*(?:到来|生效)[。！]"#
+    )
+    private static let qualification = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:banked|credits?|maybe|might|could|probably|rumou?r(?:ed)?|unconfirmed|cancel(?:led|ed)|(?:not|won['’]t) (?:be|confirmed|scheduled|happen(?:ing)?|land|arrive|come))\b|重置券|储备重置|可能|尚未确认|不会|取消"#
+    )
+
+    static func time(in row: [String: Any], announcedAt: Date) -> Date? {
+        let state = row["announcement_state"]
+        guard state == nil || state is NSNull || state as? String == "none",
+              row["group"] as? String == "reset", row["type"] as? String == "reset",
+              row["scope"] as? String == "global", row["source"] as? String == "live", row["preview"] as? Bool == false,
+              row["reset_kind"] as? String != "banked", row["banked_state"] as? String == nil,
+              row["banked_grant"] as? Bool != true,
+              let source = CodexResetEvent.trustedSourceComponents(row["url"] as? String),
+              let host = source.host?.lowercased(), CodexResetEvent.trustedPostURL(source, host: host) != nil else { return nil }
+        var texts = [row["text"], row["summary"]].compactMap { ($0 as? String).map { String($0.prefix(4000)) } }
+        if row["translation_status"] as? String == "translated", let translation = row["localized_summary"] as? String {
+            texts.append(String(translation.prefix(4000)))
         }
-        return timelineURL
+        guard !texts.contains(where: { text in
+            qualification.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+        }) else { return nil }
+        let times = Set(texts.compactMap { text in
+            date(in: text, matching: english, groups: [1, 2, 3, 4], announcedAt: announcedAt)
+                ?? date(in: text, matching: chinese, groups: [3, 4, 2, 1], announcedAt: announcedAt)
+        })
+        return times.count == 1 ? times.first : nil
+    }
+
+    private static func date(in text: String, matching expression: NSRegularExpression, groups: [Int], announcedAt: Date) -> Date? {
+        guard let match = expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+        let values = groups.map { group in Range(match.range(at: group), in: text).map { String(text[$0]) } ?? "" }
+        guard let hour = Int(values[0]), (1...12).contains(hour),
+              let zone = TimeZone(secondsFromGMT: (values[3].uppercased() == "PST" ? -8 : -7) * 3600) else { return nil }
+        let afternoon = ["pm", "下午", "晚上"].contains(values[2].lowercased())
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        guard let time = calendar.date(bySettingHour: hour % 12 + (afternoon ? 12 : 0), minute: Int(values[1]) ?? 0,
+                                       second: 0, of: announcedAt), time > announcedAt else { return nil }
+        return time
     }
 }
 
@@ -86,7 +149,8 @@ struct CodexResetTimeline {
                                          group: group, type: type, summary: String(summary.prefix(4000)),
                                          localizedSummary: (row["localized_summary"] as? String).map { String($0.prefix(4000)) },
                                          sourceURL: row["url"] as? String, bankedState: row["banked_state"] as? String,
-                                         resetKind: row["reset_kind"] as? String))
+                                         resetKind: row["reset_kind"] as? String,
+                                         scheduledAt: CodexResetSchedule.time(in: row, announcedAt: time)))
         }
         guard rows.isEmpty || !events.isEmpty else { throw CodexResetParsingError.invalidPayload }
         return CodexResetTimeline(updatedAt: date(object["updated_at"] as? String), events: events.sorted { $0.announcedAt > $1.announcedAt })
@@ -100,16 +164,18 @@ struct CodexResetLedger: Codable {
     var highWater: Date?
     var records: [String: Record] = [:]
 
-    mutating func ingest(_ events: [CodexResetEvent]) -> [CodexResetEvent] {
+    mutating func ingest(_ events: [CodexResetEvent], at now: Date = .now) -> [CodexResetEvent] {
         guard !events.isEmpty else { return [] }
         let first = !established
         let cutoff = highWater ?? .distantPast
         var notifications: [CodexResetEvent] = []
         for event in events.sorted(by: { $0.announcedAt < $1.announcedAt }) {
             let previous = records[event.id]
-            let transition = previous.map { !$0.wasNotifiable && event.isNotifiable } ?? (event.announcedAt > cutoff && event.isNotifiable)
+            let activeSchedule = event.scheduledAt.map { $0 > now } ?? true
+            let notifiable = event.isNotifiable && activeSchedule
+            let transition = notifiable && (previous.map { !$0.wasNotifiable } ?? (event.announcedAt > cutoff))
             if !first, transition { notifications.append(event) }
-            records[event.id] = Record(date: event.announcedAt, wasNotifiable: (previous?.wasNotifiable ?? false) || event.isNotifiable)
+            records[event.id] = Record(date: event.announcedAt, wasNotifiable: (previous?.wasNotifiable ?? false) || notifiable)
             highWater = max(highWater ?? .distantPast, event.announcedAt)
         }
         established = true
@@ -224,6 +290,7 @@ final class CodexResetSystemNotifications: NSObject, CodexResetNotificationSendi
 
 struct CodexResetSavedState: Codable {
     var events: [CodexResetEvent] = []
+    var pendingGlobalReset: CodexResetEvent?
     var ledger = CodexResetLedger()
     var lastAttemptAt: Date?
     var lastSuccessAt: Date?
@@ -291,7 +358,15 @@ final class CodexResetMonitor: ObservableObject {
     func setEnabled(_ value: Bool) {
         guard isEnabled != value else { return }
         isEnabled = value; defaults.set(value, forKey: Self.enabledKey)
-        if value { startIfEnabled() } else { shutdown() }
+        if value { startIfEnabled() } else {
+            shutdown()
+            acknowledgeGlobalReset()
+        }
+    }
+    func acknowledgeGlobalReset() {
+        guard saved.pendingGlobalReset != nil else { return }
+        saved.pendingGlobalReset = nil
+        persist()
     }
     /// Cancellation never changes the saved preference (used at normal app termination).
     func shutdown() {
@@ -311,7 +386,8 @@ final class CodexResetMonitor: ObservableObject {
             }
             do {
                 let wallStart = Date.now
-                let response = try await self.client.fetch(locale: L10n.language == .simplifiedChinese ? "zh" : "en")
+                // The zh variant adds translated text while retaining English summaries.
+                let response = try await self.client.fetch(locale: "zh")
                 // Add actual elapsed time to the supplied clock, so tests and Retry-After share response receipt time.
                 let receivedAt = now.addingTimeInterval(max(0, Date.now.timeIntervalSince(wallStart)))
                 guard !Task.isCancelled, self.generation == epoch, self.isEnabled else { return }
@@ -333,7 +409,10 @@ final class CodexResetMonitor: ObservableObject {
                 self.saved.sourceExpiresAt = CodexResetTimeline.date(response.header("x-published-expires-at"))
                 self.saved.sourceCheckedAt = CodexResetTimeline.date(response.header("x-published-checked-at"))
                 // Stale publications remain visible, but cannot establish or advance notification history.
-                let candidates = self.isStale(at: receivedAt) ? [] : self.saved.ledger.ingest(timeline.events)
+                let candidates = self.isStale(at: receivedAt) ? [] : self.saved.ledger.ingest(timeline.events, at: receivedAt)
+                if let reset = candidates.last(where: \.isGlobalReset) {
+                    self.saved.pendingGlobalReset = reset
+                }
                 self.failure = nil; self.notificationIssue = nil; self.persist()
                 // Persist deduplication before best-effort delivery, avoiding replay after relaunch.
                 if !candidates.isEmpty, !self.isStale(at: receivedAt) {

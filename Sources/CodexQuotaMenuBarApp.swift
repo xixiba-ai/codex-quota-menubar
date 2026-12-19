@@ -52,13 +52,18 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let shortTermItem = NSMenuItem(title: L10n.tr("正在读取额度…"), action: nil, keyEquivalent: "")
     private let resetCreditsItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let longTermItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let insightsItem = NSMenuItem()
+    private var insightsWindow: NSWindow?
     private let freshnessItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let refreshResultItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let sourceItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let codexResetSummaryItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let codexResetSourceItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let acknowledgeResetItem = NSMenuItem()
     private let codexResetSeparator = NSMenuItem.separator()
     private let appUpdater = AppUpdateCoordinator()
+    private let updateItem = NSMenuItem()
+    private var updateObservation: AnyCancellable?
     private var aboutWindow: NSWindow?
     private var sessionPanel: NSPanel?
     private var helpWindow: NSWindow?
@@ -99,6 +104,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         autoRefreshObservation = autoRefreshScheduler.$state.sink { [weak self] state in
             Task { @MainActor in
                 guard let self else { return }
+                if !self.offlinePreview { self.store.activity.observe(state) }
                 if !self.offlinePreview, state.lastTriggerResult == .succeeded,
                    let time = state.lastTriggerTime,
                    time != self.lastObservedSuccessfulRefresh {
@@ -108,7 +114,11 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
         }
         codexResetObservation = codexResetMonitor.objectWillChange.sink { [weak self] _ in
-            Task { @MainActor in self?.renderCodexResetMenu() }
+            Task { @MainActor in
+                self?.renderStatusItem()
+                self?.renderCodexResetMenu()
+                if let self, !self.offlinePreview { self.store.activity.observe(self.codexResetMonitor.events) }
+            }
         }
         freshnessTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect().sink { [weak self] _ in
             self?.renderStatusItem()
@@ -139,6 +149,12 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             return
         }
+        store.onAccountChange = { [weak self] in self?.autoRefreshScheduler.accountChanged() }
+        updateObservation = appUpdater.$release.sink { [weak self] release in
+            self?.updateItem.title = release.map { L10n.tr("发现新版本：\($0.tag)") } ?? ""
+            self?.updateItem.isHidden = release == nil
+        }
+        appUpdater.start()
         codexResetMonitor.startIfEnabled()
         Task {
             await store.start()
@@ -170,12 +186,19 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             $0.isEnabled = false
             menu.addItem($0)
         }
+        insightsItem.target = self
+        insightsItem.action = #selector(showInsights)
+        menu.addItem(insightsItem)
         menu.autoenablesItems = false
         menu.addItem(codexResetSeparator)
         [codexResetSummaryItem, codexResetSourceItem].forEach {
             $0.isEnabled = false
             menu.addItem($0)
         }
+        acknowledgeResetItem.title = L10n.tr("标记全局重置为已读")
+        acknowledgeResetItem.target = self
+        acknowledgeResetItem.action = #selector(acknowledgeGlobalReset)
+        menu.addItem(acknowledgeResetItem)
         menu.addItem(.separator())
         let sessionsItem = NSMenuItem(title: L10n.tr("定位 Codex 会话…"), action: #selector(showSessionBrowser), keyEquivalent: "f")
         sessionsItem.target = self
@@ -184,6 +207,11 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let settingsItem = NSMenuItem(title: L10n.tr("设置…"), action: #selector(showSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
+        updateItem.target = self
+        updateItem.action = #selector(showAbout)
+        updateItem.title = appUpdater.release.map { L10n.tr("发现新版本：\($0.tag)") } ?? ""
+        updateItem.isHidden = appUpdater.release == nil
+        menu.addItem(updateItem)
 
         statusItem.menu = menu
         statusItem.button?.image = nil
@@ -196,6 +224,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func applyLanguage() {
         configureStatusItem()
+        insightsWindow?.title = L10n.tr("用量与重置记录")
         settingsWindow?.title = L10n.tr("Codex Quota · 设置")
         sessionPanel?.title = L10n.tr("定位 Codex 会话")
         helpWindow?.title = L10n.tr("Codex Quota · 新手引导与帮助")
@@ -235,12 +264,15 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         statusItem?.button?.attributedTitle = NSAttributedString(string: "")
         [shortTermItem, longTermItem, resetCreditsItem].forEach { $0.attributedTitle = nil; $0.view = nil; $0.toolTip = nil }
         let now = Date.now
+        let summary = store.usageInsights.menuSummary(snapshot:store.snapshot, isCurrent:store.freshness(at:now) == .current, now:now)
+        insightsItem.title = summary ?? L10n.tr("用量与重置记录")
+        insightsItem.image = NSImage(systemSymbolName:"chart.bar",accessibilityDescription:nil)
         let reminders = QuotaReminderPolicy.evaluate(snapshot: store.snapshot, now: now,
             week: resetReminder.configuration, credit: creditReminder.configuration)
         let tier = reminders.weekTier
         guard let snapshot = store.snapshot else {
             let message = store.errorMessage
-            statusItem?.button?.title = message == nil ? L10n.tr("读取中…") : L10n.tr("额度不可用")
+            setStatusTitle(message == nil ? L10n.tr("读取中…") : L10n.tr("额度不可用"), color: nil, tooltip: freshnessItem.title)
             shortTermItem.title = message ?? L10n.tr("正在连接 Codex CLI…")
             resetCreditsItem.isHidden = true
             longTermItem.isHidden = true
@@ -259,7 +291,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let statusTitle = QuotaMenuBarPresentation.title(snapshot: snapshot,
                                                        resetDate: TimeFormatter.resetDate,
                                                        remaining: TimeFormatter.remaining)
-        statusItem?.button?.title = statusTitle
+        setStatusTitle(statusTitle, color: reminders.statusBarColor, tooltip: freshnessItem.title + " · " + reminders.sourceText)
         shortTermItem.title = isLongTermOnly
             ? L10n.tr("长期：剩余 \(snapshot.shortTerm.clampedPercent)% · \(TimeFormatter.fullDate(snapshot.shortTerm.resetsAt)) 重置")
             : L10n.tr("短周期：剩余 \(snapshot.shortTerm.clampedPercent)% · \(TimeFormatter.remaining(snapshot.shortTerm.resetsAt)) 后重置")
@@ -282,10 +314,6 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             // the summary. Always identify the actual reminder deadline here.
             resetCreditsItem.toolTip = reminders.creditStatus.statusText
             resetCreditsItem.view?.toolTip = reminders.creditStatus.statusText
-        }
-        statusItem?.button?.toolTip = freshnessItem.title + " · " + reminders.sourceText
-        if let color = reminders.statusBarColor, let button = statusItem?.button {
-            button.attributedTitle = NSAttributedString(string: statusTitle, attributes: [.foregroundColor: color])
         }
         sourceItem.title = snapshot.localizedSourceDescription
         sourceItem.toolTip = L10n.tr("更新于 \(snapshot.updatedAt.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened).locale(L10n.locale))) · \(snapshot.localizedSourceDescription)")
@@ -338,8 +366,24 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    @objc private func acknowledgeGlobalReset() {
+        codexResetMonitor.acknowledgeGlobalReset()
+    }
+
+    private func setStatusTitle(_ title: String, color: NSColor?, tooltip: String) {
+        guard let button = statusItem?.button else { return }
+        let pending = codexResetMonitor.saved.pendingGlobalReset
+        button.title = title
+        button.toolTip = pending.map { $0.label + " · " + $0.displaySummary } ?? tooltip
+        if let tint = pending == nil ? color : NSColor.systemTeal {
+            button.attributedTitle = NSAttributedString(string: title, attributes: [.foregroundColor: tint])
+        }
+    }
+
     private func renderCodexResetMenu() {
-        let event = codexResetMonitor.latestEvent
+        let pending = codexResetMonitor.saved.pendingGlobalReset
+        acknowledgeResetItem.isHidden = pending == nil
+        let event = pending ?? codexResetMonitor.latestEvent
         let hasSummary = event != nil
         codexResetSeparator.isHidden = !hasSummary
         codexResetSummaryItem.isHidden = !hasSummary
@@ -360,6 +404,20 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    @objc private func showInsights() {
+        if insightsWindow == nil {
+            let window = NSWindow(contentRect:NSRect(x:0,y:0,width:660,height:710),
+                                  styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+            window.title = L10n.tr("用量与重置记录")
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: QuotaActivityView(store:store,activity:store.activity))
+            window.center()
+            insightsWindow = window
+        }
+        insightsWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps:true)
+    }
+
     @objc func showSettings() {
         if let settingsWindow {
             settingsWindow.makeKeyAndOrderFront(nil)
@@ -375,7 +433,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             reminder: resetReminder, creditReminder: creditReminder, language: .shared,
             actions: QuotaSettingsActions(
                 refresh: { [weak self] in self?.refresh() },
-                editSchedule: { [weak self] in self?.editAutoRefreshSchedule() },
+                showInsights: { [weak self] in self?.showInsights() },
                 showSessions: { [weak self] in self?.showSessionBrowser() },
                 showHelp: { [weak self] in self?.showHelp() },
                 showAbout: { [weak self] in self?.showAbout() },
@@ -394,14 +452,15 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
 
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 700, height: 620),
-            styleMask: [.titled, .closable, .utilityWindow],
+            contentRect: NSRect(x: 0, y: 0, width: 860, height: 620),
+            styleMask: [.titled, .closable, .resizable, .utilityWindow],
             backing: .buffered,
             defer: false
         )
         panel.title = L10n.tr("定位 Codex 会话")
         panel.isReleasedWhenClosed = false
         panel.center()
+        panel.contentMinSize = NSSize(width: 860, height: 620)
         panel.contentView = NSHostingView(rootView: SessionBrowserView(store: sessionStore))
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -450,33 +509,6 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         aboutWindow = window
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-    }
-
-    @objc private func editAutoRefreshSchedule() {
-        let alert = NSAlert()
-        alert.messageText = L10n.tr("修改自动刷新触发时间")
-        alert.informativeText = L10n.tr("使用 24 小时制，以英文逗号分隔，例如：06:00, 12:30, 18:00。")
-        alert.addButton(withTitle: L10n.tr("保存"))
-        alert.addButton(withTitle: L10n.tr("取消"))
-
-        let field = NSTextField(string: AutoRefreshSchedule.formattedTimeList(autoRefreshScheduler.state.triggerMinutes))
-        field.frame = NSRect(x: 0, y: 0, width: 400, height: 24)
-        alert.accessoryView = field
-
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        guard let triggerMinutes = AutoRefreshSchedule.parseTimeList(field.stringValue),
-              autoRefreshScheduler.setTriggerMinutes(triggerMinutes) else {
-            showInvalidScheduleAlert()
-            return
-        }
-    }
-
-    private func showInvalidScheduleAlert() {
-        let alert = NSAlert()
-        alert.messageText = L10n.tr("无法保存触发时间")
-        alert.informativeText = L10n.tr("请输入有效的 24 小时时间，并用英文逗号分隔，例如：06:00, 12:30, 18:00。")
-        alert.addButton(withTitle: L10n.tr("好"))
-        alert.runModal()
     }
 
     @objc private func quit() {

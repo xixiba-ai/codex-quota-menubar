@@ -24,3 +24,5 @@ auth.json
 *.jsonl
 *.xcresult/
 *.bundle
+
+/com.apple.DeveloperTools/

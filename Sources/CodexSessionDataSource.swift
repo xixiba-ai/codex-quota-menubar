@@ -25,6 +25,7 @@ final class CodexSessionDataSource {
     }
 
     private var process: Process?
+    private var codexHome: URL?
     private var input: FileHandle?
     private var output: FileHandle?
     private var outputBuffer = Data()
@@ -36,11 +37,19 @@ final class CodexSessionDataSource {
     func listSessions() async throws -> [CodexSession] {
         try await startIfNeeded()
 
+        let active = try await listSessions(archived: false)
+        let archived = try await listSessions(archived: true)
+        let activeIDs = Set(active.map(\.id))
+        return (active + archived.filter { !activeIDs.contains($0.id) }).sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    private func listSessions(archived: Bool) async throws -> [CodexSession] {
         var sessions: [CodexSession] = []
         var cursor: String?
         repeat {
             var params: [String: Any] = [
                 "limit": 100,
+                "archived": archived,
                 "sortKey": "recency_at",
                 "sortDirection": "desc",
                 "sourceKinds": ["cli", "vscode"]
@@ -48,7 +57,7 @@ final class CodexSessionDataSource {
             if let cursor { params["cursor"] = cursor }
             let result = try await request(method: "thread/list", params: params)
             guard let data = result["data"] as? [[String: Any]] else { throw Error.invalidMessage }
-            sessions.append(contentsOf: data.compactMap(CodexSession.init(payload:)))
+            sessions.append(contentsOf: data.compactMap { CodexSession(payload: $0, archived: archived) })
             cursor = result["nextCursor"] as? String
         } while cursor != nil
 
@@ -58,6 +67,34 @@ final class CodexSessionDataSource {
     func renameSession(id: String, name: String) async throws {
         try await startIfNeeded()
         _ = try await request(method: "thread/name/set", params: ["threadId": id, "name": name])
+    }
+
+    func setArchived(_ archived: Bool, id: String) async throws {
+        try await startIfNeeded()
+        _ = try await request(method: archived ? "thread/archive" : "thread/unarchive", params: ["threadId": id])
+    }
+
+    func backupLocations() async throws -> CodexSessionBackup.Locations {
+        try await startIfNeeded()
+        guard let codexHome else { throw Error.invalidMessage }
+        let result = try await request(method: "config/read", params: ["includeLayers": false])
+        guard let config = result["config"] as? [String: Any] else { throw Error.invalidMessage }
+        // Hosted thread stores cannot be backed up using local files.
+        if let endpoint = config["experimental_thread_store_endpoint"] as? String, !endpoint.isEmpty {
+            throw CodexSessionBackup.Failure.invalidStore
+        }
+        if let store = config["experimental_thread_store"], !(store is NSNull) {
+            let local = (store as? String) == "local" || (store as? [String: Any])?["type"] as? String == "local"
+            guard local else { throw CodexSessionBackup.Failure.invalidStore }
+        }
+        func directory(_ value: String?) throws -> URL? {
+            guard let value, !value.isEmpty else { return nil }
+            guard value.hasPrefix("/") else { throw CodexSessionBackup.Failure.invalidStore }
+            return URL(fileURLWithPath: value, isDirectory: true).resolvingSymlinksInPath()
+        }
+        let sqlite = try directory(config["sqlite_home"] as? String ?? ProcessInfo.processInfo.environment["CODEX_SQLITE_HOME"])
+        let logs = try directory(config["log_dir"] as? String)
+        return .init(home: codexHome, sqlite: sqlite ?? codexHome, logs: logs ?? sqlite ?? codexHome)
     }
 
     func deleteSession(id: String) async throws {
@@ -115,10 +152,13 @@ final class CodexSessionDataSource {
             }
             do {
                 try process.run()
-                _ = try await self.request(method: "initialize", params: [
+                let result = try await self.request(method: "initialize", params: [
                     "clientInfo": ["name": "Codex Quota", "version": "1.0"],
                     "capabilities": ["experimentalApi": true]
                 ])
+                self.codexHome = (result["codexHome"] as? String).flatMap { path in
+                    path.hasPrefix("/") ? URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath() : nil
+                }
                 self.isInitialized = true
                 self.sendNotification(method: "initialized")
             } catch {
@@ -201,7 +241,7 @@ final class CodexSessionDataSource {
 }
 
 private extension CodexSession {
-    init?(payload: [String: Any]) {
+    init?(payload: [String: Any], archived: Bool) {
         guard let id = payload["id"] as? String,
               let preview = payload["preview"] as? String,
               let cwd = payload["cwd"] as? String,
@@ -209,6 +249,7 @@ private extension CodexSession {
               let updatedAt = (payload["updatedAt"] as? NSNumber)?.doubleValue else { return nil }
         self.id = id
         self.name = payload["name"] as? String
+        self.isArchived = archived
         self.preview = preview
         self.cwd = cwd
         self.createdAt = Date(timeIntervalSince1970: createdAt)

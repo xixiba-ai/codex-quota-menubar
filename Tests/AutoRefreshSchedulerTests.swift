@@ -242,6 +242,150 @@ final class AutoRefreshSchedulerTests: XCTestCase {
         XCTAssertNil(restored.lastFailureKind)
     }
 
+    func testLegacyTimesRemainActiveOnWeekdaysAndWeekends() throws {
+        let data = try JSONSerialization.data(withJSONObject: [
+            "autoRefreshEnabled": true,
+            "triggerMinutes": [540, 840]
+        ])
+        defaults.set(data, forKey: "state")
+        let restored = stateStore.load()
+        XCTAssertEqual(restored.restDayMode, .sameAsWorkdays)
+        XCTAssertNil(restored.quietHours)
+        XCTAssertNil(restored.pausedUntil)
+        XCTAssertEqual(
+            AutoRefreshSchedule.nextWindow(after: date(2026, 7, 10, 15, 0), using: restored, calendar: calendar)?.date,
+            date(2026, 7, 11, 9, 0)
+        )
+    }
+
+    func testCustomWeekendTimesPersistAndDisabledWeekendsRejectCompensation() async {
+        let trigger = RecordingTrigger()
+        let scheduler = recoveryScheduler(trigger)
+        let friday = date(2026, 7, 10, 15, 0)
+        let saturday = date(2026, 7, 11, 11, 0)
+        let monday = date(2026, 7, 13, 9, 0)
+        scheduler.setEnabled(true, at: friday)
+        scheduler.setSchedule(triggerMinutes: [540], restDayMode: .custom, restDayTriggerMinutes: [660],
+                              quietHours: nil, at: friday)
+        XCTAssertEqual(scheduler.state.nextTriggerTime, saturday)
+        XCTAssertEqual(stateStore.load(), scheduler.state)
+
+        scheduler.setSchedule(triggerMinutes: [540], restDayMode: .disabled, restDayTriggerMinutes: [660],
+                              quietHours: nil, at: friday)
+        await scheduler.handleScheduledTimer(for: saturday, now: saturday)
+        await scheduler.checkForMissedTrigger(at: saturday, reason: .wakeCompensation)
+        await scheduler.checkForMissedTrigger(at: monday.addingTimeInterval(-60), reason: .launchCompensation)
+        XCTAssertEqual(trigger.callCount, 0)
+        XCTAssertEqual(scheduler.state.nextTriggerTime, monday)
+        await scheduler.handleScheduledTimer(for: monday, now: monday)
+        XCTAssertEqual(trigger.callCount, 1)
+    }
+
+    func testOvernightQuietHoursSkipBlockedWindowsAndPastCompensation() async throws {
+        let trigger = RecordingTrigger()
+        let scheduler = recoveryScheduler(trigger)
+        let friday = date(2026, 7, 10, 20, 0)
+        let quietStart = date(2026, 7, 10, 22, 0)
+        let quietEnd = date(2026, 7, 11, 7, 0)
+        let allowed = date(2026, 7, 11, 9, 0)
+        let quiet = try XCTUnwrap(AutoRefreshQuietHours(startMinute: 1320, endMinute: 420))
+        scheduler.setEnabled(true, at: friday)
+        scheduler.setSchedule(triggerMinutes: [120, 540, 1320], restDayMode: .sameAsWorkdays,
+                              restDayTriggerMinutes: [540], quietHours: quiet, at: friday)
+        XCTAssertEqual(scheduler.state.nextTriggerTime, allowed)
+        XCTAssertEqual(stateStore.load().quietHours, quiet)
+        await scheduler.handleScheduledTimer(for: quietStart, now: quietStart)
+        await scheduler.checkForMissedTrigger(at: date(2026, 7, 11, 2, 0), reason: .wakeCompensation)
+        await scheduler.checkForMissedTrigger(at: quietEnd, reason: .clockChangeCompensation)
+        XCTAssertEqual(trigger.callCount, 0)
+        XCTAssertEqual(scheduler.state.missedTriggerCount, 0)
+        await scheduler.handleScheduledTimer(for: allowed, now: allowed)
+        XCTAssertEqual(trigger.callCount, 1)
+    }
+
+    func testPausePersistsAndResumeSkipsScheduledTimesDuringPause() async {
+        let trigger = RecordingTrigger()
+        let friday = date(2026, 7, 10, 10, 0)
+        let blocked = date(2026, 7, 10, 10, 30)
+        let resume = date(2026, 7, 10, 11, 0)
+        let end = date(2026, 7, 10, 17, 0)
+        let scheduler = recoveryScheduler(trigger)
+        scheduler.setEnabled(true, at: friday)
+        scheduler.setPausedUntil(end, at: friday)
+        XCTAssertEqual(scheduler.state.nextTriggerTime, date(2026, 7, 10, 20, 30))
+        XCTAssertEqual(stateStore.load().pausedUntil, end)
+
+        let restored = recoveryScheduler(trigger)
+        await restored.checkForMissedTrigger(at: blocked, reason: .launchCompensation)
+        restored.setPausedUntil(nil, at: resume)
+        await restored.checkForMissedTrigger(at: resume, reason: .wakeCompensation)
+        XCTAssertEqual(trigger.callCount, 0)
+        XCTAssertNil(stateStore.load().pausedUntil)
+        XCTAssertEqual(restored.state.nextTriggerTime, date(2026, 7, 10, 15, 30))
+    }
+
+    func testOverdueQuotaRetryWaitsForPauseWeekendAndQuietHours() async throws {
+        let trigger = RecordingTrigger()
+        let friday = date(2026, 7, 10, 21, 0)
+        let reportedRetry = date(2026, 7, 10, 23, 0)
+        let pauseEnd = date(2026, 7, 11, 9, 0)
+        let allowed = date(2026, 7, 13, 7, 0)
+        let quiet = try XCTUnwrap(AutoRefreshQuietHours(startMinute: 1320, endMinute: 420))
+        stateStore.save(AutoRefreshState(autoRefreshEnabled: true, pendingQuotaResetRetryTime: reportedRetry,
+                                        restDayMode: .disabled, quietHours: quiet, pausedUntil: pauseEnd))
+        let scheduler = recoveryScheduler(trigger)
+        XCTAssertEqual(scheduler.nextQuotaResetRetryTime(at: friday), allowed)
+
+        await scheduler.handleQuotaResetRetryTimer(now: reportedRetry)
+        await scheduler.checkForMissedTrigger(at: pauseEnd, reason: .wakeCompensation)
+        XCTAssertEqual(trigger.callCount, 0)
+        XCTAssertEqual(scheduler.state.nextTriggerTime, allowed)
+        await scheduler.checkForMissedTrigger(at: allowed, reason: .wakeCompensation)
+        await scheduler.handleQuotaResetRetryTimer(now: allowed)
+        XCTAssertEqual(trigger.callCount, 1)
+        XCTAssertEqual(scheduler.state.lastTriggerReason, .quotaResetRetry)
+    }
+
+    func testWeeklyRecoveryWaitsForFreshSnapshotAfterPause() async {
+        let trigger = RecordingTrigger()
+        let scheduler = recoveryScheduler(trigger)
+        let reset = date(2026, 7, 10, 12, 0)
+        let pauseStart = reset.addingTimeInterval(-60)
+        let pauseEnd = reset.addingTimeInterval(600)
+        scheduler.setEnabled(true, at: pauseStart)
+        scheduler.setPausedUntil(pauseEnd, at: pauseStart)
+        await scheduler.receiveQuotaSnapshot(weeklySnapshot(0, at: pauseStart, reset: reset), now: pauseStart)
+        let recovered = weeklySnapshot(100, at: reset, reset: reset.addingTimeInterval(604800))
+        await scheduler.receiveQuotaSnapshot(recovered, now: reset)
+        await scheduler.checkForMissedTrigger(at: pauseEnd, reason: .wakeCompensation)
+        await scheduler.receiveQuotaSnapshot(recovered, now: pauseEnd)
+        XCTAssertEqual(trigger.callCount, 0)
+        let fresh = weeklySnapshot(100, at: pauseEnd, reset: reset.addingTimeInterval(604800))
+        await scheduler.receiveQuotaSnapshot(fresh, now: pauseEnd)
+        await scheduler.receiveQuotaSnapshot(fresh, now: pauseEnd)
+        XCTAssertEqual(trigger.callCount, 1)
+        XCTAssertEqual(scheduler.state.lastTriggerReason, .quotaRecovery)
+    }
+
+    func testAccountUpdateClearsRetryAndAwaitsFreshBaseline() async {
+        let trigger = RecordingTrigger()
+        let oldTime = date(2026, 7, 10, 10, 30)
+        let change = date(2026, 7, 10, 10, 31)
+        stateStore.save(AutoRefreshState(autoRefreshEnabled: true, pendingQuotaResetRetryTime: oldTime))
+        let scheduler = recoveryScheduler(trigger)
+        await scheduler.receiveQuotaSnapshot(snapshot(0, at: oldTime), now: oldTime)
+        scheduler.accountChanged(at: change)
+        await scheduler.receiveQuotaSnapshot(snapshot(0, at: oldTime), now: change)
+        await scheduler.checkForMissedTrigger(at: change, reason: .wakeCompensation)
+        await scheduler.handleQuotaResetRetryTimer(now: change)
+        XCTAssertNil(scheduler.state.pendingQuotaResetRetryTime)
+        XCTAssertNil(scheduler.state.nextTriggerTime)
+        XCTAssertEqual(trigger.callCount, 0)
+        await scheduler.receiveQuotaSnapshot(snapshot(100, at: change), now: change)
+        XCTAssertEqual(trigger.callCount, 0)
+        XCTAssertEqual(scheduler.state.nextTriggerTime, date(2026, 7, 10, 15, 30))
+    }
+
     func testFailureClassificationDoesNotPersistRawCLIOutput() async throws {
         let secret = "private CLI diagnostics 12345"
         let scheduler = AutoRefreshScheduler(

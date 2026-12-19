@@ -11,7 +11,13 @@ final class QuotaStore: ObservableObject {
     private let refreshInterval: Duration = .seconds(60)
     private let dataSource: any UsageDataSource
 
-    init(dataSource: (any UsageDataSource)? = nil) {
+    let usageInsights: UsageInsightsStore
+    let activity: QuotaActivity
+    var onAccountChange: (() -> Void)?
+
+    init(dataSource: (any UsageDataSource)? = nil, defaults: UserDefaults = .standard) {
+        usageInsights = UsageInsightsStore(defaults: defaults)
+        activity = QuotaActivity(defaults: defaults)
         self.dataSource = dataSource ?? UsageDataSourceFactory.make()
     }
 
@@ -30,12 +36,27 @@ final class QuotaStore: ObservableObject {
         return nil
     }
 
+    private func accept(_ snapshot: CodexUsageSnapshot) {
+        latestError = nil
+        usageInsights.record(snapshot)
+        if usageInsights.hasAccount(for: snapshot) { activity.observe(snapshot) }
+        else { activity.resetBaseline() }
+        state = .available(snapshot)
+    }
+
     func start() async {
         guard refreshTask == nil else { return }
+        (dataSource as? CodexAppServerUsageDataSource)?.accountChanged = { [weak self] in
+            guard let self else { return }
+            liveUpdateRevision += 1
+            usageInsights.accountChanged()
+            activity.resetBaseline()
+            state = .loading(nil)
+            onAccountChange?()
+        }
         (dataSource as? any LiveUsageDataSource)?.setUpdateHandler { [weak self] snapshot in
             self?.liveUpdateRevision += 1
-            self?.latestError = nil
-            self?.state = .available(snapshot)
+            self?.accept(snapshot)
         }
         await refresh()
         refreshTask = Task { [weak self] in
@@ -57,8 +78,7 @@ final class QuotaStore: ObservableObject {
         do {
             let snapshot = try await dataSource.fetchUsage()
             guard revisionAtStart == liveUpdateRevision else { return }
-            latestError = nil
-            state = .available(snapshot)
+            accept(snapshot)
         } catch {
             guard revisionAtStart == liveUpdateRevision else { return }
             latestError = error

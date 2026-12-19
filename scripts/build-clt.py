@@ -128,6 +128,7 @@ def verify(args):
     work.mkdir(parents=True, exist_ok=True)
     sdk = sdk_path()
     suites = [
+        ('usage-insights', 'USAGE_INSIGHTS_CLI_TEST', ['Sources/UsageInsights.swift', 'Sources/UsageModels.swift', 'Sources/Localization.swift', 'Tests/UsageInsightsTests.swift']),
         ('credit-reminder', 'CREDIT_REMINDER_CLI_TEST', ['Sources/ResetReminder.swift', 'Sources/CreditExpirationReminder.swift', 'Sources/ResetReminderPresentation.swift', 'Sources/UsageModels.swift', 'Sources/Localization.swift', 'Tests/CreditExpirationReminderTests.swift']),
         ('app-update', 'UPDATE_CLI_TEST', ['Sources/AppUpdateChecker.swift', 'Sources/UpdateHTTPClient.swift', 'Sources/UpdateInstallation.swift', 'Tests/UpdateCLITests.swift']),
         ('reset-reminder', 'RESET_REMINDER_CLI_TEST', ['Sources/ResetReminder.swift', 'Sources/UsageModels.swift', 'Sources/Localization.swift', 'Tests/ResetReminderTests.swift']),

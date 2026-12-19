@@ -64,6 +64,7 @@ struct AppRelease: Equatable {
     let tag: String
     let url: URL
     var assets: [AppReleaseAsset] = []
+    var notes: String? = nil
 
     var updateAssets: (image: AppReleaseAsset, checksums: AppReleaseAsset)? {
         let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
@@ -136,7 +137,7 @@ struct AppUpdateChecker {
             .compactMap { release -> (version: AppVersion, release: AppRelease, isPrerelease: Bool)? in
                 guard let version = AppVersion(tag: release.tagName),
                       let url = Self.releaseURL(for: release.tagName) else { return nil }
-                return (version, AppRelease(tag: release.tagName, url: url, assets: release.assets ?? []), release.prerelease ?? false)
+                return (version, AppRelease(tag: release.tagName, url: url, assets: release.assets ?? [], notes: release.body.map { String($0.prefix(12000)) }), release.prerelease ?? false)
             }
         guard !validReleases.isEmpty else { throw AppUpdateError.invalidResponse }
         let newest = validReleases
@@ -158,10 +159,11 @@ struct AppUpdateChecker {
         let draft: Bool
         let assets: [AppReleaseAsset]?
         let prerelease: Bool?
+        let body: String?
 
         enum CodingKeys: String, CodingKey {
             case tagName = "tag_name"
-            case draft, assets, prerelease
+            case draft, assets, prerelease, body
         }
     }
 }

@@ -4,7 +4,10 @@ import XCTest
 @testable import Codex_Quota
 final class CodexResetMonitorTests: XCTestCase {
     @MainActor
-    func testPublicTimelineAndMonitor() async throws { XCTAssertGreaterThan(try await CodexResetChecks.run(), 40) }
+    func testPublicTimelineAndMonitor() async throws {
+        let count = try await CodexResetChecks.run()
+        XCTAssertGreaterThan(count, 40)
+    }
 }
 #endif
 
@@ -46,8 +49,8 @@ enum CodexResetChecks {
         func expect(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
             guard try condition() else { throw Failure(description: message) }; checks += 1
         }
-        let now = Date.now
         let iso = ISO8601DateFormatter()
+        let now = max(Date.now, iso.date(from: "2026-12-11T23:04:00Z")!)
         func row(_ id: String, seconds: Double, state: String? = "announced", group: String = "reset", banked: String? = nil) -> [String: Any] {
             var r: [String: Any] = ["id": id, "announced_at": iso.string(from: now.addingTimeInterval(seconds)), "group": group,
                                   "type": group, "summary": "Public synthetic event", "url": "https://x.com/codex_reset/status/12345"]
@@ -69,6 +72,51 @@ enum CodexResetChecks {
         try expect(real.events[3].kind == .unconfirmed, "none not confirmation despite free-form flags")
         try expect(real.events.filter { $0.kind == .confirmedReset }.count == 17, "only explicit announced states confirm")
         try expect(real.events.filter { $0.group == "reset" && $0.announcementState == nil }.allSatisfy { !$0.isNotifiable }, "missing announcement state never notifies")
+        let scheduledPost = "2131494304573215049"
+        let scheduleCheck = iso.date(from: "2026-12-11T23:04:00Z")!
+        let scheduledTime = iso.date(from: "2026-12-12T04:00:00Z")!
+        let scheduleText = "有两个值得庆祝的理由。重置将在太平洋标准时间 (PST) 晚上 8 点到来。尽情享受吧。"
+        var scheduleRow: [String: Any] = [
+            "id": scheduledPost, "announced_at": "2026-12-11T21:00:18.000Z", "group": "reset", "type": "reset",
+            "summary": "Fun fact, 3X usage for GPT-6.3 Astra means that the resets hit 3X harder. Two rea",
+            "localized_summary": scheduleText, "translation_status": "translated",
+            "scope": "global", "source": "live", "preview": false, "announcement_state": "none",
+            "url": "https://x.com/thsottiaux/status/\(scheduledPost)"
+        ]
+        let explicit = try parsed([scheduleRow])[0]
+        try expect(explicit.kind == .scheduledReset && explicit.isGlobalReset && explicit.scheduledAt == scheduledTime, "translated exact time converts from PST and has a scheduled label")
+        scheduleRow.removeValue(forKey: "announcement_state")
+        try expect(try parsed([scheduleRow])[0].kind == .scheduledReset, "affirmative timed post is recognized when state is absent")
+        var scheduledEnglish = scheduleRow
+        scheduledEnglish.removeValue(forKey: "localized_summary")
+        scheduledEnglish["text"] = "Happy birthday! The reset will land at 8 pm PST. Enjoy!"
+        try expect(try parsed([scheduledEnglish])[0].scheduledAt == scheduledTime, "affirmative timed English text is recognized")
+        for text in [
+            "Will the reset land at 8 pm PST?",
+            "The reset will land at 8 pm PST?",
+            "The reset will not land at 8 pm PST.",
+            "The reset might land at 8 pm PST.",
+            "The reset will land at 8 pm PST. It is unconfirmed.",
+            "The reset will land at 8 pm PST. Correction: it will not happen.",
+            "The banked reset will land at 8 pm PST.",
+            "重置将在太平洋标准时间 (PST) 晚上 8 点到来吗？",
+            "重置可能在太平洋标准时间 (PST) 晚上 8 点到来。"
+        ] {
+            var other = scheduleRow
+            other["localized_summary"] = text
+            try expect(try parsed([other])[0].kind == .unconfirmed, "uncertain or credit text stays unconfirmed")
+        }
+        for (field, invalidValue): (String, Any) in [
+            ("group", "credits"), ("scope", "account"), ("source", "archive"), ("preview", true),
+            ("announcement_state", "teaser"), ("announcement_state", false), ("translation_status", "pending"), ("reset_kind", "banked"),
+            ("url", "https://x.com/unknown/status/123")
+        ] {
+            var other = scheduleRow
+            other[field] = invalidValue
+            try expect(try !parsed([other])[0].isNotifiable, "wrong \(field) cannot become a scheduled reset")
+        }
+        var expiredLedger = CodexResetLedger(established: true, records: [scheduledPost: .init(date: explicit.announcedAt, wasNotifiable: false)])
+        try expect(expiredLedger.ingest([explicit], at: scheduledTime).isEmpty, "past schedules cannot notify from a prior unconfirmed record")
         for bad in [Data("{}".utf8), Data("{\"events\":null}".utf8), Data("not JSON".utf8), try response([["id": "bad"]]).data] {
             do { _ = try CodexResetTimeline.parse(bad, now: now); throw Failure(description: "invalid payload accepted") }
             catch is CodexResetParsingError { checks += 1 }
@@ -115,14 +163,57 @@ enum CodexResetChecks {
         let monitor = CodexResetMonitor(defaults: d, client: client, notifications: notifications, schedulesAutomatically: false)
         try expect(monitor.isEnabled && monitor.events.isEmpty && !monitor.saved.ledger.established, "migrate enabled only, never old cache/cursor")
         await monitor.checkNow(at: now)?.value
-        try expect(client.calls == 1 && notifications.delivered.isEmpty, "monitor first baseline silent")
+        try expect(client.calls == 1 && notifications.delivered.isEmpty && monitor.saved.pendingGlobalReset == nil, "monitor first baseline silent")
         try expect(notifications.authorizeCalls == 0, "reading/migration never requests new system authorization")
         try expect(monitor.checkNow(at: now.addingTimeInterval(30)) == nil, "manual refresh honors one-minute throttle")
         await monitor.checkNow(at: now.addingTimeInterval(61))?.value
         try expect(notifications.delivered == ["second"], "monitor delivers new confirmed event")
+        try expect(monitor.saved.pendingGlobalReset?.id == "second", "confirmed reset highlights the status title")
+        let reopened = CodexResetMonitor(defaults: d, client: client, notifications: notifications, schedulesAutomatically: false)
+        try expect(reopened.saved.pendingGlobalReset?.id == "second", "highlight survives restart")
+        let upgradeDefaults = defaults()
+        upgradeDefaults.set(true, forKey: CodexResetMonitor.enabledKey)
+        var previous = CodexResetSavedState()
+        previous.ledger = CodexResetLedger(established: true, highWater: explicit.announcedAt,
+                                           records: [scheduledPost: .init(date: explicit.announcedAt, wasNotifiable: false)])
+        var untranslated = scheduleRow
+        untranslated.removeValue(forKey: "localized_summary")
+        previous.events = try parsed([untranslated])
+        upgradeDefaults.set(try JSONEncoder().encode(previous), forKey: CodexResetMonitor.cacheKey)
+        let upgradeClient = CodexResetFakeClient()
+        let upgradeNotifications = CodexResetFakeNotifications()
+        upgradeClient.replies = [
+            try response([scheduleRow], at: scheduleCheck),
+            try response([scheduleRow], at: scheduleCheck.addingTimeInterval(61))
+        ]
+        let upgraded = CodexResetMonitor(defaults: upgradeDefaults, client: upgradeClient, notifications: upgradeNotifications, schedulesAutomatically: false)
+        try expect(upgraded.events.first?.kind == .unconfirmed, "older cache decodes with absent schedule")
+        await upgraded.checkNow(at: scheduleCheck)?.value
+        try expect(upgraded.saved.pendingGlobalReset?.kind == .scheduledReset && upgradeNotifications.delivered == [scheduledPost], "schedule transition after upgrade highlights and notifies")
+        try expect(upgradeClient.locales == ["zh"], "complete bilingual payload fetched in a single request")
+        upgraded.acknowledgeGlobalReset()
+        await upgraded.checkNow(at: scheduleCheck.addingTimeInterval(61))?.value
+        try expect(upgraded.saved.pendingGlobalReset == nil && upgradeNotifications.delivered == [scheduledPost], "acknowledged scheduled reset stays deduplicated")
+        upgraded.shutdown()
+        monitor.acknowledgeGlobalReset()
+        try expect(monitor.saved.pendingGlobalReset == nil, "acknowledgement clears highlight")
+        notifications.permissionValue = "denied"
+        let creditRow = row("new-credit", seconds: 63, group: "credits", banked: "available")
+        let teaser = row("future-reset", seconds: 64, state: "teaser")
+        client.replies = [try response([creditRow, teaser], at: now.addingTimeInterval(122)),
+                          try response([creditRow, row("future-reset", seconds: 64)], at: now.addingTimeInterval(183)),
+                          try response([creditRow, row("future-reset", seconds: 64)], at: now.addingTimeInterval(244))]
+        await monitor.checkNow(at: now.addingTimeInterval(122))?.value
+        try expect(monitor.saved.pendingGlobalReset == nil, "credits and teasers do not highlight")
+        await monitor.checkNow(at: now.addingTimeInterval(183))?.value
+        try expect(monitor.saved.pendingGlobalReset?.id == "future-reset" && notifications.delivered == ["second"], "new confirmation highlights despite denied notifications")
+        monitor.acknowledgeGlobalReset()
+        await monitor.checkNow(at: now.addingTimeInterval(244))?.value
+        try expect(monitor.saved.pendingGlobalReset == nil, "repeat confirmation stays acknowledged")
+        notifications.permissionValue = "authorized"
         let beforeFailure = monitor.events
         client.fails = true
-        await monitor.checkNow(at: now.addingTimeInterval(122))?.value
+        await monitor.checkNow(at: now.addingTimeInterval(305))?.value
         try expect(monitor.failure != nil && monitor.events == beforeFailure && monitor.saved.lastSuccessAt != nil, "failure retains cache and previous success")
         monitor.setEnabled(false)
         try expect(!monitor.isChecking && monitor.checkNow(at: now.addingTimeInterval(200)) == nil, "disabled never fetches")
